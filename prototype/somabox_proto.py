@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+"""
+somabox_proto.py — Phase 2 prototype: state machine + 480x320 renderer.
+
+Behaviour is no longer hardcoded: dwell, long-press, menu idle, view/sort/genre
+and the DAC card all come from config.py -> /etc/somabox/settings.json.
+Change them with `python3 config.py set ...`, from the knob menu (view/sort
+persist), or later from the web page — no code edits, no restarts.
+
+  python3 somabox_proto.py --live --stdin
+  python3 somabox_proto.py --live --demo --snapshot frames/
+  python3 somabox_proto.py --live --evdev /dev/input/by-id/usb-Keychron_...
+  python3 somabox_proto.py --settings /tmp/bench.json --live --stdin   # sandbox
+"""
+from __future__ import annotations
+
+import argparse, json, os, select, sys, time, zlib
+from functools import lru_cache
+
+from PIL import Image, ImageDraw, ImageFont
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import config as C
+
+cfg = None                      # created in main(); honours --settings / $SOMABOX_SETTINGS
+
+
+def dwell():      return cfg.get("ui.dwell_ms") / 1000.0
+def long_press(): return cfg.get("ui.long_press_ms") / 1000.0
+def menu_idle():  return cfg.get("ui.menu_idle_s")
+
+
+W, H = 480, 320                 # the real panel. HDMI is a scaled copy of this.
+
+CW, CCW, PRESS, HOLD = "cw", "ccw", "press", "hold"
+
+BG, FG, DIM, ACCENT = (13, 13, 17), (238, 238, 242), (140, 142, 156), (255, 176, 64)
+TILES = [(214, 110, 44), (58, 132, 196), (168, 78, 138), (64, 152, 112),
+         (196, 158, 58), (114, 104, 196), (188, 72, 72)]
+
+SORTS = ("popularity", "az", "genre", "featured", "starred")
+VIEWS = ("all", "favorites", "genre")
+LABEL = {"all": "All", "favorites": "Favorites", "genre": "Genre",
+         "popularity": "Popularity", "az": "A\u2013Z", "featured": "Featured",
+         "starred": "Starred", "somafm": "SOMA", "airplay": "AIRPLAY"}
+
+FIXTURE = [
+    dict(id="groovesalad", title="Groove Salad", genre="ambient|electronic", listeners=1552, featured=0, listening="Kalabi - Inside The Sun"),
+    dict(id="dronezone", title="Drone Zone", genre="ambient", listeners=1204, featured=0, listening="Astral Navigator - Deep Field"),
+    dict(id="spacestation", title="Space Station Soma", genre="ambient|electronic", listeners=643, featured=0, listening="Eguana - Frozen Light"),
+    dict(id="beatblender", title="Beat Blender", genre="electronic|chill", listeners=812, featured=0, listening="Lemonade - Perfect Blue"),
+    dict(id="lush", title="Lush", genre="chill|electronic", listeners=934, featured=0, listening="Rameses B - Open Skies"),
+    dict(id="defcon", title="DEF CON Radio", genre="electronic", listeners=498, featured=0, listening="C418 - Minecraft"),
+    dict(id="secretagent", title="Secret Agent", genre="lounge|chill", listeners=377, featured=0, listening="Kraak & Smaak - Squeeze Me"),
+    dict(id="u80s", title="Underground 80s", genre="80s|rock", listeners=521, featured=0, listening="The Cure - A Forest"),
+    dict(id="indiepop", title="Indie Pop Rocks!", genre="indie|pop", listeners=288, featured=0, listening="Belle & Sebastian - Piazza"),
+    dict(id="christmas", title="Christmas Lounge", genre="chill|holiday", listeners=110, featured=5, listening="Vince Guaraldi - Christmas Time"),
+]
+
+
+# ── data ────────────────────────────────────────────────────────────────
+def load_stations(live=False):
+    if live:
+        try:
+            import urllib.request
+            req = urllib.request.Request("https://somafm.com/channels.json",
+                                         headers={"User-Agent": "SomaBox/0.1 (prototype)"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                chans = json.load(r)["channels"]
+            print(f"# live: {len(chans)} stations", file=sys.stderr)
+            return [dict(id=c["id"], title=c["title"], genre=c.get("genre") or "",
+                         listeners=int(c.get("listeners") or 0),
+                         featured=int(c.get("featured") or 0),
+                         listening=str(c.get("lastPlaying") or ""),
+                         stream=next((p["url"] for p in c.get("playlists", [])
+                                      if p.get("format") == "aac"), ""))
+                    for c in chans]
+        except Exception as e:
+            print(f"! live fetch failed ({e}); using fixture", file=sys.stderr)
+    return [dict(s, stream=s.get("stream", "")) for s in FIXTURE]
+
+
+def sort_key(s, mode, star_order):
+    if mode == "az":       return (s["title"].lower(),)
+    if mode == "genre":    return (s["genre"].split("|")[0], s["title"].lower())
+    if mode == "featured": return (s["featured"] or 99, s["title"].lower())
+    if mode == "starred":  return (star_order.get(s["id"], 999),)
+    return (-s["listeners"], s["title"].lower())
+
+
+# ── status file the web page reads (no IPC, no SD writes) ───────────────
+def publish_state(app):
+    try:
+        os.makedirs(C.RUN, exist_ok=True)
+        st = app.candidate()
+        data = {"ts": int(time.time()), "mode": app.mode, "source": app.source,
+                "station": st["id"] if st else None,
+                "title": st["title"] if st else None,
+                "listeners": st["listeners"] if st else 0,
+                "view": app.view, "sort": app.sort}
+        tmp = os.path.join(C.RUN, "state.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, os.path.join(C.RUN, "state.json"))
+    except OSError:
+        pass                       # bench/laptop: no /run/somabox, not an error
+
+
+# ── player (stub; mpv behind --audio) ───────────────────────────────────
+class Player:
+    def __init__(self, audio=False):
+        self.audio, self.proc = audio, None
+
+    def play(self, st):
+        print(f"\u25b6 {st['title']}  ({st['listeners']} listening)", flush=True)
+        if not self.audio:
+            return
+        import subprocess
+        self.stop()
+        card = cfg.get("audio.dac_card")          # read at use: next play() picks it up
+        self.proc = subprocess.Popen(
+            ["mpv", "--no-video", "--really-quiet",
+             f"--audio-device=alsa/plughw:CARD={card}", st["stream"]])
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc = None
+            print("\u25a0 stopped", flush=True)
+
+
+# ── the state machine ───────────────────────────────────────────────────
+class App:
+    def __init__(self, stations, player):
+        self.stations, self.player = stations, player
+        self.favs = self._load_favs()
+        self.view = cfg.get("ui.view")
+        self.sort = cfg.get("ui.sort")
+        self.genre = cfg.get("ui.genre") or None
+        if self.view == "favorites":
+            self.sort = "starred"
+        self.source = "somafm"
+        self.mode = "playing"
+        self.list, self.idx = [], 0
+        self.current = stations[0]["id"] if stations else None
+        self.deadline, self.rows, self.row, self.backup = 0.0, [], 0, None
+        self.refresh()
+        cfg.subscribe(self.on_config)
+
+    # --- settings changed elsewhere (web page, `config.py set`, another process)
+    def on_config(self, key, value):
+        if key == "ui.view" and value != self.view:
+            self.view = value
+            if value == "favorites" and self.sort != "starred":
+                self.sort = "starred"
+                cfg.set("ui.sort", "starred")
+            elif value != "favorites" and self.sort == "starred":
+                self.sort = "popularity"
+                cfg.set("ui.sort", "popularity")
+            if value == "genre" and not self.genre:
+                g = self.genres()
+                self.genre = g[0] if g else None
+                cfg.set("ui.genre", self.genre or "")
+            self.build_rows()
+            self.refresh()
+        elif key == "ui.sort" and value != self.sort:
+            self.sort = value
+            self.refresh()
+        elif key == "ui.genre" and (value or None) != self.genre:
+            self.genre = value or None
+            self.refresh()
+
+    # --- favorites: ordered by when they were starred, never by feed order
+    def _load_favs(self):
+        try:
+            with open(C.FAVS) as f:
+                return json.load(f)
+        except Exception:
+            try:
+                with open(os.path.expanduser("~/.somabox-favorites.json")) as f:
+                    return json.load(f)
+            except Exception:
+                return []
+
+    def _save_favs(self):
+        for path in (C.FAVS, os.path.expanduser("~/.somabox-favorites.json")):
+            try:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(self.favs, f)
+                os.replace(tmp, path)
+                return
+            except OSError:
+                continue
+
+    def toggle_fav(self):
+        if self.current in self.favs:
+            self.favs.remove(self.current)
+        else:
+            self.favs.append(self.current)
+        self._save_favs()
+        if self.view == "favorites":
+            self.refresh()
+
+    # --- derived list
+    def refresh(self):
+        star = {sid: i for i, sid in enumerate(self.favs)}
+        items = self.stations
+        if self.view == "favorites":
+            items = [s for s in items if s["id"] in star]
+        elif self.view == "genre" and self.genre:
+            items = [s for s in items if self.genre in s["genre"].split("|")]
+        self.list = sorted(items, key=lambda s: sort_key(s, self.sort, star))
+        ids = [s["id"] for s in self.list]
+        if self.current in ids:
+            self.idx = ids.index(self.current)
+        elif self.list:
+            self.idx = 0
+
+    def candidate(self):
+        return self.list[self.idx] if self.list else None
+
+    def _scrub(self, step, now):
+        if not self.list:
+            return
+        self.idx = (self.idx + step) % len(self.list)
+        self.mode, self.deadline = "scrubbing", now + dwell()
+
+    def commit(self, now):
+        st = self.candidate()
+        if st and st["id"] != self.current:
+            self.current = st["id"]
+            self.player.play(st)
+        self.mode = "playing"
+
+    def standby(self):
+        self.mode = "standby"
+        self.player.stop()
+
+    # --- menu
+    def genres(self):
+        return sorted({g for s in self.stations for g in s["genre"].split("|") if g})
+
+    def build_rows(self):
+        r = [dict(key="view", label="Stations", kind="choice", options=list(VIEWS))]
+        if self.view == "genre":
+            r.append(dict(key="genre", label="Genre", kind="choice", options=self.genres() or ["-"]))
+        r += [dict(key="sort", label="Sort", kind="choice", options=list(SORTS)),
+              dict(key="fav", label="Star this station", kind="toggle"),
+              dict(key="source", label="Source", kind="choice", options=["somafm", "airplay"]),
+              dict(key="standby", label="Standby", kind="action")]
+        self.rows = r
+        self.row = min(self.row, len(r) - 1)
+
+    def value(self, key):
+        if key == "fav":
+            return "\u2605" if self.current in self.favs else "\u2606"
+        v = {"view": self.view, "genre": self.genre, "sort": self.sort,
+             "source": self.source}.get(key)
+        return LABEL.get(v, str(v))
+
+    def step_value(self, key, step):
+        row = next(r for r in self.rows if r["key"] == key)
+        if row["kind"] != "choice":
+            return
+        opts = row["options"]
+        cur = {"view": self.view, "genre": self.genre, "sort": self.sort,
+               "source": self.source}.get(key)
+        val = opts[(opts.index(cur) + step) % len(opts)] if cur in opts else opts[0]
+        setattr(self, key, val)
+        if key in ("view", "sort", "genre"):          # persist: these are settings
+            cfg.set(f"ui.{key}", val or "")
+        if key == "view":
+            if val == "genre" and not self.genre:
+                g = self.genres()
+                self.genre = g[0] if g else None
+                cfg.set("ui.genre", self.genre or "")
+            if val == "favorites":
+                self.sort = "starred"; cfg.set("ui.sort", "starred")
+            elif self.sort == "starred":
+                self.sort = "popularity"; cfg.set("ui.sort", "popularity")
+            self.build_rows()
+        self.refresh()
+
+    def close_menu(self, now):
+        st = self.candidate()
+        if st and st["id"] != self.current:
+            self.mode, self.deadline = "scrubbing", now + dwell()
+        else:
+            self.mode = "playing"
+
+    # --- events
+    def handle(self, ev, now):
+        m = self.mode
+        if m == "standby":
+            if ev == PRESS:
+                self.mode = "playing"
+            return
+
+        if m == "playing":
+            if ev == CW:    self._scrub(+1, now)
+            elif ev == CCW: self._scrub(-1, now)
+            elif ev == PRESS:
+                self.build_rows(); self.row = 0
+                self.mode, self.deadline = "menu_list", now + menu_idle()
+            elif ev == HOLD:
+                self.standby()
+            return
+
+        if m == "scrubbing":
+            if ev in (CW, CCW):  self._scrub(1 if ev == CW else -1, now)
+            elif ev == PRESS:    self.commit(now)
+            elif ev == HOLD:                                  # cancel the scrub
+                ids = [s["id"] for s in self.list]
+                self.idx = ids.index(self.current) if self.current in ids else 0
+                self.mode = "playing"
+            return
+
+        if m == "menu_list":
+            if ev == CW:    self.row = (self.row + 1) % len(self.rows); self.deadline = now + menu_idle()
+            elif ev == CCW: self.row = (self.row - 1) % len(self.rows); self.deadline = now + menu_idle()
+            elif ev == PRESS:
+                row = self.rows[self.row]
+                if row["kind"] == "choice":
+                    self.backup = getattr(self, row["key"], None)
+                    if row["key"] == "view":
+                        self.backup = self.view
+                    self.mode, self.deadline = "menu_edit", now + menu_idle()
+                elif row["key"] == "fav":
+                    self.toggle_fav()
+                elif row["key"] == "standby":
+                    self.standby()
+            elif ev == HOLD:
+                self.close_menu(now)
+            return
+
+        if m == "menu_edit":
+            row = self.rows[self.row]
+            if ev in (CW, CCW):
+                self.step_value(row["key"], 1 if ev == CW else -1)
+                self.deadline = now + menu_idle()
+            elif ev == PRESS:
+                self.mode, self.deadline = "menu_list", now + menu_idle()
+            elif ev == HOLD:                                  # discard
+                if self.backup is not None and row["key"] in ("view", "genre", "sort", "source"):
+                    setattr(self, row["key"], self.backup)
+                    if row["key"] in ("view", "genre", "sort"):
+                        cfg.set(f"ui.{row['key']}", self.backup or "")
+                    if row["key"] == "view":
+                        self.build_rows()
+                    self.refresh()
+                self.mode, self.deadline = "menu_list", now + menu_idle()
+
+    def tick(self, now):
+        if self.mode == "scrubbing" and now >= self.deadline:
+            self.commit(now); return True
+        if self.mode in ("menu_list", "menu_edit") and now >= self.deadline:
+            self.close_menu(now); return True
+        return False
+
+
+# ── rendering: always exactly 480x320 ───────────────────────────────────
+@lru_cache(maxsize=None)
+def font(size, bold=True):
+    p = ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+         else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    if os.path.exists(p):
+        return ImageFont.truetype(p, size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def wrap(text, fnt, maxw, maxlines=2):
+    out, cur = [], ""
+    for w in text.split():
+        t = (cur + " " + w).strip()
+        if fnt.getlength(t) <= maxw:
+            cur = t
+        else:
+            if cur:
+                out.append(cur)
+            cur = w
+            if len(out) == maxlines:
+                break
+    if cur and len(out) < maxlines:
+        out.append(cur)
+    return out or [""]
+
+
+def draw_nowplaying(d, app, now):
+    st = app.candidate()
+    if not st:
+        return
+    badge, f = LABEL[app.source], font(15)
+    bw = f.getlength(badge) + 22
+    d.rounded_rectangle((W - bw - 14, 12, W - 14, 40), 8, fill=(34, 34, 44))
+    d.text((W - 14 - bw / 2, 26), badge, font=f, fill=ACCENT, anchor="mm")
+
+    d.rounded_rectangle((14, 92, 164, 242), 14, fill=TILES[zlib.crc32(st["id"].encode()) % len(TILES)])
+    d.text((89, 167), "".join(w[0] for w in st["title"].split()[:2]).upper(), font=font(52), fill=(255, 255, 255), anchor="mm")
+
+    x0, wmax = 178, 288
+    for i, ln in enumerate(wrap(st["title"], font(30), wmax)):
+        d.text((x0, 52 + i * 34), ln, font=font(30), fill=FG)
+    d.text((x0, 100), f"{st['listeners']:,} listening", font=font(18, False), fill=DIM)
+    for i, ln in enumerate(wrap(st.get("listening") or "\u2014", font(22, False), wmax)):
+        d.text((x0, 138 + i * 28), ln, font=font(22, False), fill=FG)
+
+    if app.mode == "scrubbing":
+        cur = next((s for s in app.list if s["id"] == app.current), None)
+        still = cur["title"] if cur else "\u2014"
+        p = max(0.0, min(1.0, 1 - (app.deadline - now) / dwell()))
+        d.text((14, 264), f"still playing \u00b7 {still}", font=font(16, False), fill=DIM)
+        d.rounded_rectangle((14, 292, W - 14, 302), 5, fill=(38, 38, 48))
+        d.rounded_rectangle((14, 292, 14 + int((W - 28) * p), 302), 5, fill=ACCENT)
+
+
+def draw_menu(d, app, now):
+    d.text((20, 20), "MENU", font=font(22), fill=DIM)
+    hint = "press = open" if app.mode == "menu_list" else "turn = change \u00b7 press = ok \u00b7 hold = cancel"
+    d.text((W - 20, 28), hint, font=font(14, False), fill=DIM, anchor="rm")
+
+    y = 60
+    for i, row in enumerate(app.rows):
+        sel = (i == app.row)
+        if sel:
+            d.rounded_rectangle((12, y - 6, W - 12, y + 30), 10, fill=(36, 36, 46))
+        col = ACCENT if sel else FG
+        d.text((30, y), row["label"], font=font(24, sel), fill=col)
+        if row["kind"] == "choice":
+            v = app.value(row["key"])
+            edit = "\u27e8 " if (sel and app.mode == "menu_edit") else ""
+            d.text((W - 30, y + 2), edit + v, font=font(22, sel), fill=col, anchor="ra")
+        elif row["kind"] == "toggle":
+            d.text((W - 30, y), app.value(row["key"]), font=font(24), fill=col, anchor="ra")
+        y += 38
+
+    cur = next((s for s in app.list if s["id"] == app.current), None)
+    d.text((20, 290), f"playing: {cur['title'] if cur else '\u2014'}", font=font(15, False), fill=DIM)
+    if app.mode == "menu_list":
+        p = max(0.0, min(1.0, 1 - (app.deadline - now) / menu_idle()))
+        d.rounded_rectangle((12, 308, W - 12, 313), 2, fill=(34, 34, 42))
+        d.rounded_rectangle((12, 308, 12 + int((W - 24) * p), 313), 2, fill=(70, 70, 86))
+
+
+def render(app, now):
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+    if app.mode == "standby":
+        d.rounded_rectangle((W // 2 - 60, H // 2 - 3, W // 2 + 60, H // 2 + 3), 3, fill=(40, 40, 50))
+    elif app.mode in ("menu_list", "menu_edit"):
+        draw_menu(d, app, now)
+    else:
+        draw_nowplaying(d, app, now)
+    return img
+
+
+# ── presenters ──────────────────────────────────────────────────────────
+class SnapshotPresenter:
+    def __init__(self, outdir):
+        os.makedirs(outdir, exist_ok=True)
+        self.dir, self.n, self.tag, self.t = outdir, 0, None, 0.0
+
+    def present(self, img, tag, now=0.0):
+        if tag == self.tag and now - self.t < 0.4:
+            return
+        self.n += 1
+        self.tag, self.t = tag, now
+        img.save(os.path.join(self.dir, f"{self.n:03d}-{tag}.png"))
+        print(f"# frame {self.n:03d} {tag}", flush=True)
+
+
+class HdmiPresenter:
+    def __init__(self, scale=3, driver=os.environ.get("SDL_VIDEODRIVER", "kmsdrm")):
+        os.environ["SDL_VIDEODRIVER"] = driver
+        import pygame
+        self.pg = pygame
+        pygame.display.init()
+        self.screen = pygame.display.set_mode((W * scale, H * scale))
+
+    def present(self, img, tag, now=0.0):
+        pg = self.pg
+        s = pg.image.frombytes(img.tobytes(), (W, H), "RGB")
+        s = s.convert(self.screen)   # match display format: kmsdrm is 32-bit, PIL surface is 24-bit
+        pg.transform.scale(s, self.screen.get_size(), self.screen)
+        pg.display.flip()
+
+
+# ── input sources ───────────────────────────────────────────────────────
+class EvdevDial:
+    """Rotary encoder stand-in on an evdev device: numpad, keyboard, or the real thing.
+
+    Every key argument takes comma-separated aliases, so KEY_KPENTER,KEY_ENTER
+    works whichever one the numpad reports.
+
+    Hold semantics: holding a press key for ui.long_press_ms emits HOLD instead
+    of PRESS (kernel autorepeat, value 2, is ignored). A key listed in `hold`
+    emits HOLD on its down edge — a shortcut for keys you can't hold.
+    """
+    def __init__(self, path, cw="KEY_VOLUMEUP", ccw="KEY_VOLUMEDOWN",
+                 press="KEY_MUTE", hold="", grab=False):
+        import evdev
+        self.ec = evdev.ecodes
+        self.dev = evdev.InputDevice(path)
+        self._grab = grab
+        if grab:
+            self.dev.grab()          # EVIOCGRAB: the console stops seeing this device
+        names = lambda v: {getattr(self.ec, n.strip())
+                           for n in str(v or "").split(",") if n.strip()}
+        self.k_cw, self.k_ccw = names(cw), names(ccw)
+        self.k_press, self.k_hold = names(press), names(hold)
+        self._down, self._fired = None, False
+
+    def close(self):
+        if self._grab:
+            try:
+                self.dev.ungrab()
+            except OSError:
+                pass
+
+    def poll(self, timeout):
+        out = []
+        if self._down is not None and not self._fired and time.monotonic() - self._down > long_press():
+            self._fired = True
+            out.append(HOLD)
+        if select.select([self.dev.fd], [], [], timeout)[0]:
+            for e in self.dev.read():
+                if e.type == self.ec.EV_KEY:
+                    if e.value == 2:                 # kernel autorepeat
+                        continue
+                    if e.value == 1:                 # down
+                        if e.code in self.k_cw:      out.append(CW)
+                        elif e.code in self.k_ccw:   out.append(CCW)
+                        elif e.code in self.k_press:
+                            self._down, self._fired = time.monotonic(), False
+                        elif e.code in self.k_hold:
+                            out.append(HOLD)
+                    elif e.code in self.k_press and self._down is not None:   # up
+                        if not self._fired:
+                            out.append(PRESS)
+                        self._down = None
+                elif e.type == self.ec.EV_REL and e.code == self.ec.REL_WHEEL:
+                    out.append(CW if e.value > 0 else CCW)
+        return out
+
+
+class StdinDial:
+    MAP = {"r": CW, "l": CCW, ".": PRESS, "_": HOLD}
+
+    def __init__(self):
+        import termios, tty
+        self.fd = sys.stdin.fileno()
+        self.old = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+
+    def close(self):
+        import termios
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def poll(self, timeout):
+        if not select.select([self.fd], [], [], timeout)[0]:
+            return []
+        ch = os.read(self.fd, 1).decode(errors="ignore")
+        return [self.MAP[ch]] if ch in self.MAP else []
+
+
+class ScriptDial:
+    def __init__(self, script):
+        self.script, self.t0 = list(script), time.monotonic()
+
+    def poll(self, timeout):
+        time.sleep(min(timeout, 0.05))
+        now = time.monotonic() - self.t0
+        out = [ev for t, ev in self.script if t <= now]
+        self.script = [(t, ev) for t, ev in self.script if t > now]
+        return out
+
+
+DEMO = [(0.5, CW), (1.6, CW), (2.6, PRESS), (3.4, CW), (4.2, PRESS), (5.2, CW),
+        (6.0, PRESS), (6.8, CW), (7.8, HOLD), (8.4, HOLD), (9.2, HOLD)]
+
+
+def capture(path):
+    import evdev
+    dev = evdev.InputDevice(path)
+    print(f"# {dev.name} — turn/press the dial, Ctrl-C to stop", flush=True)
+    for e in dev.read_loop():
+        if e.type in (evdev.ecodes.EV_KEY, evdev.ecodes.EV_REL):
+            name = evdev.ecodes.bytype[e.type].get(e.code, e.code)
+            print(f"{evdev.ecodes.EV[e.type]:<8} {name!s:<18} value={e.value}", flush=True)
+
+
+def main():
+    global cfg
+    p = argparse.ArgumentParser()
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--stdin", action="store_true")
+    p.add_argument("--evdev")
+    p.add_argument("--grab", action="store_true", help="EVIOCGRAB the device so the console stops receiving it")
+    p.add_argument("--capture")
+    p.add_argument("--key-cw", default="KEY_VOLUMEUP")
+    p.add_argument("--key-ccw", default="KEY_VOLUMEDOWN")
+    p.add_argument("--key-press", default="KEY_MUTE")
+    p.add_argument("--key-hold", default="", help="comma-separated keys that fire hold immediately (e.g. KEY_KPDOT)")
+    p.add_argument("--snapshot", metavar="DIR")
+    p.add_argument("--scale", type=int, default=3)
+    p.add_argument("--audio", action="store_true")
+    p.add_argument("--demo", action="store_true")
+    p.add_argument("--settings", metavar="FILE",
+                   help="alternate settings file (default: $SOMABOX_SETTINGS or /etc/somabox/settings.json)")
+    a = p.parse_args()
+
+    if a.capture:
+        return capture(a.capture)
+
+    if a.settings:
+        os.environ["SOMABOX_SETTINGS"] = os.path.abspath(a.settings)
+    cfg = C.Config()
+    cfg.watch()                       # picks up edits made by the web page / another process
+    print(f"# settings {cfg.path}\n"
+          f"# dwell={cfg.get('ui.dwell_ms')}ms hold={cfg.get('ui.long_press_ms')}ms "
+          f"menu_idle={cfg.get('ui.menu_idle_s')}s view={cfg.get('ui.view')} "
+          f"sort={cfg.get('ui.sort')} dac={cfg.get('audio.dac_card')}", flush=True)
+
+    app = App(load_stations(a.live), Player(a.audio))
+    presenter = SnapshotPresenter(a.snapshot) if a.snapshot else HdmiPresenter(a.scale)
+
+    if a.evdev:
+        src = EvdevDial(a.evdev, a.key_cw, a.key_ccw, a.key_press, a.key_hold, grab=a.grab)
+    elif a.stdin:
+        src = StdinDial()
+        print("# dial: r=next l=prev .=press _=hold  (Ctrl-C to quit)", flush=True)
+    else:
+        src = ScriptDial(DEMO)
+
+    dirty, last_state = True, None
+    try:
+        while True:
+            for ev in src.poll(0.05):
+                app.handle(ev, time.monotonic())
+                dirty = True
+            now = time.monotonic()
+            if app.tick(now):
+                dirty = True
+            if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit"):
+                presenter.present(render(app, now), app.mode, now)
+                dirty = False
+            sig = (app.mode, app.current, app.view, app.sort)
+            if sig != last_state:
+                publish_state(app)
+                last_state = sig
+            time.sleep(0.02)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if isinstance(src, StdinDial):
+            src.close()
+        app.player.stop()
+
+
+if __name__ == "__main__":
+    main()

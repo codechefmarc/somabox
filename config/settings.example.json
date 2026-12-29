@@ -1,0 +1,16 @@
+{
+  "airplay.idle_return_s": 120,
+  "airplay.name": "SomaBox",
+  "audio.dac_card": "Audio",
+  "audio.stream_format": "aac",
+  "display.brightness": 80,
+  "display.dim_after_s": 60,
+  "display.standby_after_s": 0,
+  "system.hostname": "somabox",
+  "ui.dwell_ms": 700,
+  "ui.genre": "",
+  "ui.long_press_ms": 600,
+  "ui.menu_idle_s": 10,
+  "ui.sort": "popularity",
+  "ui.view": "all"
+}
