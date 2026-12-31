@@ -241,7 +241,8 @@ class TrackPoller(threading.Thread):
                 pass
 
     def fetch(self):
-        if self.app.source != "somafm":
+        if (self.app.source != "somafm"
+                or getattr(self.app, "mode", "") == "standby"):
             return None
         sid = self.app.current
         req = urllib.request.Request(self.URL.format(sid),
@@ -286,6 +287,8 @@ class Player:
             print("\u25a0 stopped", flush=True)
 
 
+PAUSE_DIM, PAUSE_SLEEP, DIM_BLEND = 60.0, 30.0, 0.62   # paused -> dim -> standby
+
 # ── the state machine ───────────────────────────────────────────────────
 class App:
     def __init__(self, stations, player):
@@ -300,6 +303,9 @@ class App:
         self.mode = "playing"
         self.menu_from = None            # mode the menu was opened from
         self.paused = False
+        self.paused_at, self.dimmed = 0.0, False
+        self.ap_paused_at = 0.0
+        self._cd_sec = None
         self.sub = None
         self._opt_cache = {}
         self.suppress_until = 0.0        # ignore an AirPlay take-over until then
@@ -398,7 +404,19 @@ class App:
 
     def standby(self):
         self.mode = "standby"
+        self.paused, self.paused_at, self.dimmed = False, 0.0, False
+        self.ap_paused_at = 0.0
         self.player.stop()
+        if self.source == "airplay":        # phone side: stop streaming too
+            self._dbus("org.gnome.ShairportSync.DropSession")
+
+    def wake(self, now):
+        self.ap_paused_at, self.dimmed = 0.0, False
+        if self.source == "airplay":
+            self.mode = "airplay"
+            return
+        self.mode = "playing"
+        self._resume_somafm()            # standby stopped mpv; start it again
 
     # --- menu
     def genres(self):
@@ -425,6 +443,8 @@ class App:
             self.airplay_remote("PlayPause")  # phone pauses; np.paused follows
             return
         self.paused = not self.paused
+        self.paused_at = now if self.paused else 0.0
+        self.dimmed = False
         if self.paused:
             fn = getattr(self.player, "pause", None)
             if callable(fn):
@@ -632,13 +652,18 @@ class App:
     def handle(self, ev, now):
         m = self.mode
         if m == "standby":
-            if ev == PRESS:
-                self.mode = "airplay" if self.source == "airplay" else "playing"
+            if ev in (PRESS, HOLD):
+                self.wake(now)
+                if ev == HOLD:
+                    self.open_menu(now)
             return
 
         if m == "playing":
             if ev in (CW, CCW):
-                self.paused = False
+                was = self.paused
+                self.paused, self.paused_at, self.dimmed = False, 0.0, False
+                if was:
+                    self._resume_somafm()
                 self._scrub(1 if ev == CW else -1, now)
             elif ev == PRESS:
                 self.toggle_pause(now)
@@ -709,7 +734,40 @@ class App:
                     self.refresh()
                 self.mode, self.deadline = "menu_list", now + menu_idle()
 
+    def pause_age(self, now):
+        """Seconds the current pause has lasted, or None if nothing is paused."""
+        if self.mode == "airplay":
+            if getattr(self.airplay, "paused", False):
+                return max(0.0, now - self.ap_paused_at) if self.ap_paused_at else 0.0
+            return None
+        if self.mode == "playing" and self.paused and self.paused_at:
+            return now - self.paused_at
+        return None
+
     def tick(self, now):
+        if self.mode == "airplay":              # phone paused: same 60 s / 30 s ladder
+            if getattr(self.airplay, "paused", False):
+                if not self.ap_paused_at:
+                    self.ap_paused_at = now
+                    return True
+                dt = now - self.ap_paused_at
+                if dt >= PAUSE_DIM + PAUSE_SLEEP:
+                    self.standby()
+                    return True
+                if dt >= PAUSE_DIM and not self.dimmed:
+                    self.dimmed = True
+                    return True
+            elif self.ap_paused_at or self.dimmed:
+                self.ap_paused_at, self.dimmed = 0.0, False
+                return True
+        elif self.mode == "playing" and self.paused and self.paused_at:
+            dt = now - self.paused_at
+            if dt >= PAUSE_DIM + PAUSE_SLEEP:
+                self.standby()
+                return True
+            if dt >= PAUSE_DIM and not self.dimmed:
+                self.dimmed = True
+                return True
         if self.mode == "scrubbing" and now >= self.deadline:
             self.commit(now); return True
         if self.mode == "menu_sub" and now >= self.deadline:
@@ -866,8 +924,15 @@ def render(app, now):
         draw_submenu(d, app, now)
     else:
         draw_nowplaying(d, app, now, img)
-        if getattr(app, "paused", False):
-            d.text((W - 20, 24), "PAUSED", font=font(16), fill=ACCENT, anchor="ra")
+    if getattr(app, "dimmed", False):
+        img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), DIM_BLEND)
+    age = app.pause_age(now)
+    if age is not None:                 # drawn after the blend so it stays legible
+        d = ImageDraw.Draw(img)
+        d.text((W - 20, 24), "PAUSED", font=font(16), fill=ACCENT, anchor="ra")
+        if app.dimmed:
+            d.text((W - 20, 46), "standby in %ds" % max(0, int(PAUSE_DIM + PAUSE_SLEEP - age)),
+                   font=font(14, False), fill=DIM, anchor="ra")
     return img
 
 
@@ -1078,6 +1143,9 @@ def main():
     app = App(load_stations(a.live), Player(a.audio))
     app.airplay = NP.NowPlaying()          # shairport-sync metadata pipe
     app.art = ArtCache(app.stations)        # station logos, background fetch
+    # start paused: nothing is playing until the knob is pressed
+    if app.mode == "playing" and getattr(app.player, "proc", None) is None:
+        app.paused, app.paused_at, app.dimmed = True, time.monotonic(), False
     poller = TrackPoller(app)
     poller.start()
     presenter = SnapshotPresenter(a.snapshot) if a.snapshot else HdmiPresenter(a.scale)
@@ -1116,6 +1184,11 @@ def main():
             now = time.monotonic()
             if app.tick(now):
                 dirty = True
+            if app.dimmed:              # countdown ticks: force one redraw per second
+                sec = int(now)
+                if sec != app._cd_sec:
+                    app._cd_sec = sec
+                    dirty = True
             got = poller.take()
             if got and got[0] == app.current:
                 st = next((x for x in app.stations if x["id"] == app.current), None)
