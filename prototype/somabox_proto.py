@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse, json, os, select, sys, time, zlib
 from functools import lru_cache
+import nowplaying as NP
+import subprocess
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -141,6 +143,11 @@ class App:
             self.sort = "starred"
         self.source = "somafm"
         self.mode = "playing"
+        self.menu_from = None            # mode the menu was opened from
+        self.paused = False
+        self.sub = None
+        self._opt_cache = {}
+        self.suppress_until = 0.0        # ignore an AirPlay take-over until then
         self.list, self.idx = [], 0
         self.current = stations[0]["id"] if stations else None
         self.deadline, self.rows, self.row, self.backup = 0.0, [], 0, None
@@ -242,7 +249,175 @@ class App:
     def genres(self):
         return sorted({g for s in self.stations for g in s["genre"].split("|") if g})
 
-    def build_rows(self):
+    # -- AirPlay-aware menu --------------------------------------------
+    _AIRPLAY_ROWS = [
+        {"kind": "choice", "key": "source", "label": "Source"},
+        {"kind": "action", "key": "standby", "label": "Standby"},
+    ]
+    _DEST, _OBJ = "org.gnome.ShairportSync", "/org/gnome/ShairportSync"
+
+    # -- transport / menu helpers ---------------------------------------
+    def open_menu(self, now, origin=None):
+        self.menu_from = origin or self.mode
+        self.row = 0
+        self.build_rows()
+        if self.rows and self.rows[0].get("key") == "back" and len(self.rows) > 1:
+            self.row = 1                     # start on the first real option
+        self.mode, self.deadline = "menu_list", now + menu_idle()
+
+    def toggle_pause(self, now):
+        if self.source == "airplay":
+            self.airplay_remote("PlayPause")  # phone pauses; np.paused follows
+            return
+        self.paused = not self.paused
+        if self.paused:
+            fn = getattr(self.player, "pause", None)
+            if callable(fn):
+                try:
+                    fn(); return
+                except Exception:
+                    pass
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+        else:
+            for name in ("resume", "unpause"):
+                fn = getattr(self.player, name, None)
+                if callable(fn):
+                    try:
+                        fn(); return
+                    except Exception:
+                        pass
+            self._resume_somafm()
+
+    def open_sub(self, key, now):
+        opts = self._options(key)
+        self.backup = getattr(self, key, None)
+        if key == "view":
+            self.backup = self.view
+        if opts:
+            cur = self.value(key) if key != "source" else (
+                "AirPlay" if self.source == "airplay" else "SomaFM")
+            if cur in opts:                   # rotate so the current value is first
+                i = opts.index(cur)
+                opts = opts[i:] + opts[:i]
+            else:
+                opts = None
+        if not opts or len(opts) < 2:
+            self.mode, self.deadline = "menu_edit", now + menu_idle()
+            return
+        self.sub = {"key": key, "opts": opts, "idx": 0}
+        self.mode, self.deadline = "menu_sub", now + menu_idle()
+
+    def _options(self, key):
+        """Enumerate a choice row by cycling step_value and reading value()."""
+        if key == "source":
+            return ["SomaFM", "AirPlay"]
+        if key not in ("view", "sort", "genre"):
+            return None                       # unknown, or (dac) not safe to probe
+        if key in self._opt_cache:
+            return self._opt_cache[key]
+        start, opts, steps = self.value(key), [], 0
+        try:
+            opts.append(start)
+            for _ in range(12):
+                self._step_value_base(key, 1); steps += 1
+                v = self.value(key)
+                if v == start:
+                    self._opt_cache[key] = opts
+                    return opts
+                if v not in opts:
+                    opts.append(v)
+        except Exception:
+            pass
+        for _ in range(steps):                # no clean cycle: rewind, give up
+            try:
+                self._step_value_base(key, -1)
+            except Exception:
+                break
+        return None
+
+    def apply_opt(self, now):
+        sub = self.sub
+        if not sub:
+            return
+        key, idx, n = sub["key"], sub["idx"], len(sub["opts"])
+        if key == "source":
+            self.set_source("airplay" if sub["opts"][idx] == "AirPlay" else "somafm", now)
+            self.sub, self.menu_from = None, None   # a source change closes the menu
+            self.mode = "airplay" if self.source == "airplay" else "playing"
+            return
+        try:
+            if idx:
+                step = 1 if idx <= n - idx else -1
+                for _ in range(idx if step > 0 else n - idx):
+                    self._step_value_base(key, step)
+                self.refresh()
+        except Exception:
+            pass
+        self.sub = None
+        self.build_rows()
+        self.mode, self.deadline = "menu_list", now + menu_idle()
+
+    def build_rows(self, *a, **k):
+        if self.source == "airplay":
+            rows = [dict(r) for r in self._AIRPLAY_ROWS]
+        else:
+            r = self._build_rows_base(*a, **k)
+            rows = list(r) if isinstance(r, list) else list(self.rows)
+        if not any(x.get("key") == "back" for x in rows):
+            rows.insert(0, {"kind": "back", "key": "back", "label": "Back"})
+        self.rows = rows
+        self.row = max(0, min(self.row, len(rows) - 1))
+
+    def value(self, key, *a, **k):
+        if key == "source":
+            return "AirPlay" if self.source == "airplay" else "SomaFM"
+        return self._value_base(key, *a, **k)
+
+    def step_value(self, key, d, *a, **k):
+        if key == "source":
+            return self.set_source("somafm" if self.source == "airplay" else "airplay")
+        return self._step_value_base(key, d, *a, **k)
+
+    def set_source(self, name, now=None):
+        if name == self.source:
+            return
+        now = time.monotonic() if now is None else now
+        self.paused = False
+        if name == "airplay":
+            self.player.stop()
+            self.suppress_until = 0.0
+            self.source, self.mode = "airplay", "airplay"
+        else:
+            self.source, self.mode = "somafm", "playing"
+            self.suppress_until = now + 12.0
+            self._dbus("org.gnome.ShairportSync.DropSession")
+            self._resume_somafm()
+
+    def _dbus(self, member, background=True):
+        cmd = ["dbus-send", "--system", "--print-reply", "--type=method_call",
+               "--dest=" + self._DEST, self._OBJ, member]
+        try:
+            if background:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=1.5)
+        except Exception:
+            pass
+
+    def airplay_remote(self, cmd):
+        """PlayPause / Next / Previous -> the sending device (iPhone)."""
+        self._dbus("org.gnome.ShairportSync.RemoteControl." + cmd)
+
+    def _resume_somafm(self):
+        st = next((x for x in self.stations if x["id"] == self.current), None)
+        if st:
+            self.player.play(st)
+
+    def _build_rows_base(self):
         r = [dict(key="view", label="Stations", kind="choice", options=list(VIEWS))]
         if self.view == "genre":
             r.append(dict(key="genre", label="Genre", kind="choice", options=self.genres() or ["-"]))
@@ -253,14 +428,14 @@ class App:
         self.rows = r
         self.row = min(self.row, len(r) - 1)
 
-    def value(self, key):
+    def _value_base(self, key):
         if key == "fav":
             return "\u2605" if self.current in self.favs else "\u2606"
         v = {"view": self.view, "genre": self.genre, "sort": self.sort,
              "source": self.source}.get(key)
         return LABEL.get(v, str(v))
 
-    def step_value(self, key, step):
+    def _step_value_base(self, key, step):
         row = next(r for r in self.rows if r["key"] == key)
         if row["kind"] != "choice":
             return
@@ -284,6 +459,10 @@ class App:
         self.refresh()
 
     def close_menu(self, now):
+        origin, self.menu_from = self.menu_from, None
+        if origin == "airplay" and self.source == "airplay":                  # menu was opened over the AirPlay screen
+            self.mode = "airplay"                # go back to it; never restart SomaFM
+            return
         st = self.candidate()
         if st and st["id"] != self.current:
             self.mode, self.deadline = "scrubbing", now + dwell()
@@ -295,17 +474,17 @@ class App:
         m = self.mode
         if m == "standby":
             if ev == PRESS:
-                self.mode = "playing"
+                self.mode = "airplay" if self.source == "airplay" else "playing"
             return
 
         if m == "playing":
-            if ev == CW:    self._scrub(+1, now)
-            elif ev == CCW: self._scrub(-1, now)
+            if ev in (CW, CCW):
+                self.paused = False
+                self._scrub(1 if ev == CW else -1, now)
             elif ev == PRESS:
-                self.build_rows(); self.row = 0
-                self.mode, self.deadline = "menu_list", now + menu_idle()
+                self.toggle_pause(now)
             elif ev == HOLD:
-                self.standby()
+                self.open_menu(now)
             return
 
         if m == "scrubbing":
@@ -318,21 +497,37 @@ class App:
             return
 
         if m == "menu_list":
-            if ev == CW:    self.row = (self.row + 1) % len(self.rows); self.deadline = now + menu_idle()
-            elif ev == CCW: self.row = (self.row - 1) % len(self.rows); self.deadline = now + menu_idle()
-            elif ev == PRESS:
+            n = len(self.rows) or 1
+            if ev == CW:    self.row = (self.row + 1) % n; self.deadline = now + menu_idle()
+            elif ev == CCW: self.row = (self.row - 1) % n; self.deadline = now + menu_idle()
+            elif ev == PRESS and self.rows:
                 row = self.rows[self.row]
-                if row["kind"] == "choice":
-                    self.backup = getattr(self, row["key"], None)
-                    if row["key"] == "view":
-                        self.backup = self.view
-                    self.mode, self.deadline = "menu_edit", now + menu_idle()
-                elif row["key"] == "fav":
-                    self.toggle_fav()
-                elif row["key"] == "standby":
+                if row.get("key") == "back":
+                    self.close_menu(now)
+                elif row.get("kind") == "choice":
+                    self.open_sub(row["key"], now)
+                elif row.get("key") == "fav":
+                    self.toggle_fav(); self.build_rows()
+                elif row.get("key") == "standby":
                     self.standby()
             elif ev == HOLD:
                 self.close_menu(now)
+            return
+
+        if m == "menu_sub":
+            sub = self.sub
+            if not sub:
+                self.mode, self.deadline = "menu_list", now + menu_idle()
+                return
+            n = len(sub["opts"])
+            if ev in (CW, CCW) and n:
+                sub["idx"] = (sub["idx"] + (1 if ev == CW else -1)) % n
+                self.deadline = now + menu_idle()
+            elif ev == PRESS:
+                self.apply_opt(now)
+            elif ev == HOLD:
+                self.sub = None
+                self.mode, self.deadline = "menu_list", now + menu_idle()
             return
 
         if m == "menu_edit":
@@ -344,7 +539,10 @@ class App:
                 self.mode, self.deadline = "menu_list", now + menu_idle()
             elif ev == HOLD:                                  # discard
                 if self.backup is not None and row["key"] in ("view", "genre", "sort", "source"):
-                    setattr(self, row["key"], self.backup)
+                    if row["key"] == "source":
+                        self.set_source(self.backup or "somafm")
+                    else:
+                        setattr(self, row["key"], self.backup)
                     if row["key"] in ("view", "genre", "sort"):
                         cfg.set(f"ui.{row['key']}", self.backup or "")
                     if row["key"] == "view":
@@ -355,6 +553,10 @@ class App:
     def tick(self, now):
         if self.mode == "scrubbing" and now >= self.deadline:
             self.commit(now); return True
+        if self.mode == "menu_sub" and now >= self.deadline:
+            self.sub = None
+            self.mode, self.deadline = "menu_list", now + menu_idle()
+            return True
         if self.mode in ("menu_list", "menu_edit") and now >= self.deadline:
             self.close_menu(now); return True
         return False
@@ -420,7 +622,7 @@ def draw_nowplaying(d, app, now):
 
 def draw_menu(d, app, now):
     d.text((20, 20), "MENU", font=font(22), fill=DIM)
-    hint = "press = open" if app.mode == "menu_list" else "turn = change \u00b7 press = ok \u00b7 hold = cancel"
+    hint = "turn = move \u00b7 press = select \u00b7 hold = back" if app.mode == "menu_list" else "turn = change \u00b7 press = ok \u00b7 hold = cancel"
     d.text((W - 20, 28), hint, font=font(14, False), fill=DIM, anchor="rm")
 
     y = 60
@@ -438,23 +640,61 @@ def draw_menu(d, app, now):
             d.text((W - 30, y), app.value(row["key"]), font=font(24), fill=col, anchor="ra")
         y += 38
 
-    cur = next((s for s in app.list if s["id"] == app.current), None)
-    d.text((20, 290), f"playing: {cur['title'] if cur else '\u2014'}", font=font(15, False), fill=DIM)
+    if app.source == "airplay":
+        who = getattr(getattr(app, "airplay", None), "sender", "")
+        label = "source: airplay" + (f" \u00b7 {who}" if who else "")
+    else:
+        cur = next((s for s in app.list if s["id"] == app.current), None)
+        label = "playing: " + (cur["title"] if cur else "\u2014")
+    d.text((20, 290), label, font=font(15, False), fill=DIM)
     if app.mode == "menu_list":
         p = max(0.0, min(1.0, 1 - (app.deadline - now) / menu_idle()))
         d.rounded_rectangle((12, 308, W - 12, 313), 2, fill=(34, 34, 42))
         d.rounded_rectangle((12, 308, 12 + int((W - 24) * p), 313), 2, fill=(70, 70, 86))
 
 
+def draw_submenu(d, app, now):
+    sub = app.sub or {"key": "", "opts": [], "idx": 0}
+    n = len(sub["opts"])
+    label = next((r.get("label", "") for r in app.rows if r.get("key") == sub["key"]), sub["key"])
+    d.text((20, 20), label.upper(), font=font(22), fill=DIM)
+    d.text((W - 20, 28), "turn = move \u00b7 press = ok \u00b7 hold = back",
+           font=font(14, False), fill=DIM, anchor="rm")
+    span = 5
+    top = max(0, min(sub["idx"] - span // 2, max(0, n - span)))
+    y = 62
+    for i in range(top, min(n, top + span)):
+        sel = (i == sub["idx"])
+        if sel:
+            d.rounded_rectangle((12, y - 6, W - 12, y + 30), 10, fill=(36, 36, 46))
+        col = ACCENT if sel else FG
+        d.text((30, y), sub["opts"][i], font=font(24, sel), fill=col)
+        if i == 0:
+            d.text((W - 30, y + 4), "current", font=font(14, False), fill=DIM, anchor="ra")
+        y += 38
+    if n > span:
+        d.text((W - 20, 290), "%d/%d" % (sub["idx"] + 1, n),
+               font=font(14, False), fill=DIM, anchor="ra")
+    p = max(0.0, min(1.0, 1 - (app.deadline - now) / menu_idle()))
+    d.rounded_rectangle((12, 308, W - 12, 313), 2, fill=(34, 34, 42))
+    d.rounded_rectangle((12, 308, 12 + int((W - 24) * p), 313), 2, fill=(70, 70, 86))
+
+
 def render(app, now):
+    if app.mode == "airplay":                       # AirPlay owns the screen
+        return NP.render_airplay(app.airplay)
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
     if app.mode == "standby":
         d.rounded_rectangle((W // 2 - 60, H // 2 - 3, W // 2 + 60, H // 2 + 3), 3, fill=(40, 40, 50))
     elif app.mode in ("menu_list", "menu_edit"):
         draw_menu(d, app, now)
+    elif app.mode == "menu_sub":
+        draw_submenu(d, app, now)
     else:
         draw_nowplaying(d, app, now)
+        if getattr(app, "paused", False):
+            d.text((W - 20, 24), "PAUSED", font=font(16), fill=ACCENT, anchor="ra")
     return img
 
 
@@ -501,7 +741,7 @@ class EvdevDial:
     emits HOLD on its down edge — a shortcut for keys you can't hold.
     """
     def __init__(self, path, cw="KEY_VOLUMEUP", ccw="KEY_VOLUMEDOWN",
-                 press="KEY_MUTE", hold="", grab=False):
+                 press="KEY_MUTE", hold="", grab=False, quit=""):
         import evdev
         self.ec = evdev.ecodes
         self.dev = evdev.InputDevice(path)
@@ -512,6 +752,7 @@ class EvdevDial:
                            for n in str(v or "").split(",") if n.strip()}
         self.k_cw, self.k_ccw = names(cw), names(ccw)
         self.k_press, self.k_hold = names(press), names(hold)
+        self.k_quit, self.quit = names(quit), False
         self._down, self._fired = None, False
 
     def close(self):
@@ -538,6 +779,8 @@ class EvdevDial:
                             self._down, self._fired = time.monotonic(), False
                         elif e.code in self.k_hold:
                             out.append(HOLD)
+                        elif e.code in self.k_quit:
+                            self.quit = True
                     elif e.code in self.k_press and self._down is not None:   # up
                         if not self._fired:
                             out.append(PRESS)
@@ -593,7 +836,40 @@ def capture(path):
             print(f"{evdev.ecodes.EV[e.type]:<8} {name!s:<18} value={e.value}", flush=True)
 
 
+def _escape(src, presenter):
+    """True when the app should exit.
+
+    src.quit   - evdev quit key (KEY_KPASTERISK) or terminal 'q'
+    SDL_QUIT   - SDL's SIGINT/SIGTERM handler turns the signal into an event
+    KEYDOWN    - on a local tty SDL mutes the console keyboard, so Ctrl-C never
+                 becomes a signal; it arrives as a plain key event instead
+    """
+    if getattr(src, "quit", False):
+        return True
+    if type(src).__name__ == "SdlKeyDial":      # it drains pygame's queue itself
+        return False
+    pg = getattr(presenter, "pg", None)
+    if pg is None:
+        return False
+    pg.event.pump()
+    for e in pg.event.get():
+        if e.type == pg.QUIT:
+            return True
+        if e.type == pg.KEYDOWN:
+            if e.key in (pg.K_q, pg.K_ESCAPE):
+                return True
+            if e.key in (pg.K_c, pg.K_d) and e.mod & pg.KMOD_CTRL:
+                return True
+    return False
+
+
 def main():
+    os.environ.setdefault("SDL_NO_SIGNAL_HANDLERS", "1")   # otherwise SDL2 eats Ctrl-C into an unread SDL_QUIT
+    import signal
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    def _sigterm(_s, _f):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _sigterm)
     global cfg
     p = argparse.ArgumentParser()
     p.add_argument("--live", action="store_true")
@@ -605,6 +881,7 @@ def main():
     p.add_argument("--key-ccw", default="KEY_VOLUMEDOWN")
     p.add_argument("--key-press", default="KEY_MUTE")
     p.add_argument("--key-hold", default="", help="comma-separated keys that fire hold immediately (e.g. KEY_KPDOT)")
+    p.add_argument("--key-quit", default="", help="comma-separated keys that quit (e.g. KEY_KPASTERISK)")
     p.add_argument("--snapshot", metavar="DIR")
     p.add_argument("--scale", type=int, default=3)
     p.add_argument("--audio", action="store_true")
@@ -626,10 +903,11 @@ def main():
           f"sort={cfg.get('ui.sort')} dac={cfg.get('audio.dac_card')}", flush=True)
 
     app = App(load_stations(a.live), Player(a.audio))
+    app.airplay = NP.NowPlaying()          # shairport-sync metadata pipe
     presenter = SnapshotPresenter(a.snapshot) if a.snapshot else HdmiPresenter(a.scale)
 
     if a.evdev:
-        src = EvdevDial(a.evdev, a.key_cw, a.key_ccw, a.key_press, a.key_hold, grab=a.grab)
+        src = EvdevDial(a.evdev, a.key_cw, a.key_ccw, a.key_press, a.key_hold, grab=a.grab, quit=a.key_quit)
     elif a.stdin:
         src = StdinDial()
         print("# dial: r=next l=prev .=press _=hold  (Ctrl-C to quit)", flush=True)
@@ -638,14 +916,31 @@ def main():
 
     dirty, last_state = True, None
     try:
-        while True:
-            for ev in src.poll(0.05):
-                app.handle(ev, time.monotonic())
+        while not _escape(src, presenter):
+            for tag in app.airplay.poll(0):          # metadata pipe -> state
                 dirty = True
+                if (tag in ("start", "conn") and app.mode != "airplay"
+                        and time.monotonic() >= app.suppress_until):
+                    if app.mode in ("playing", "scrubbing"):
+                        app.player.stop()            # AirPlay takes over
+                    app.source = "airplay"
+                    app.mode = "airplay"
+            now = time.monotonic()
+            for ev in src.poll(0.05):
+                dirty = True
+                if app.mode == "airplay":            # spin = next/prev, press = play/pause, hold = menu
+                    if ev == PRESS:   app.airplay_remote("PlayPause")
+                    elif ev == CW:    app.airplay_remote("Next")
+                    elif ev == CCW:   app.airplay_remote("Previous")
+                    elif ev == HOLD:
+                        app.open_menu(now, "airplay")
+                    continue
+                app.handle(ev, now)
+            now = time.monotonic()
             now = time.monotonic()
             if app.tick(now):
                 dirty = True
-            if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit"):
+            if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit", "menu_sub"):
                 presenter.present(render(app, now), app.mode, now)
                 dirty = False
             sig = (app.mode, app.current, app.view, app.sort)
@@ -659,6 +954,7 @@ def main():
         if isinstance(src, StdinDial):
             src.close()
         app.player.stop()
+        app.airplay.close()
 
 
 if __name__ == "__main__":
