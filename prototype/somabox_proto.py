@@ -18,6 +18,7 @@ import argparse, json, os, select, sys, time, zlib
 from functools import lru_cache
 import nowplaying as NP
 import subprocess
+import threading, urllib.request
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -106,6 +107,56 @@ def publish_state(app):
         os.replace(tmp, os.path.join(C.RUN, "state.json"))
     except OSError:
         pass                       # bench/laptop: no /run/somabox, not an error
+
+
+def split_track(s):
+    """'Artist - Title' -> (artist, title); SomaFM uses a hyphen or an em dash."""
+    for sep in (" \u2014 ", " - ", " \u2013 "):
+        if sep in s:
+            a, _, t = s.partition(sep)
+            return a.strip(), t.strip()
+    return "", s.strip()
+
+
+class TrackPoller(threading.Thread):
+    """Ask somafm.com what the current channel is playing, every `every` seconds."""
+
+    URL = "https://somafm.com/songs/{}.json"
+
+    def __init__(self, app, every=20.0, timeout=6.0):
+        super().__init__(daemon=True)
+        self.app, self.every, self.timeout = app, every, timeout
+        self.result = None                    # (station_id, "Artist - Title")
+        self._wake = threading.Event()
+
+    def run(self):
+        while not self._wake.wait(self.every):
+            try:
+                self.result = self.fetch()
+            except Exception:
+                pass
+
+    def fetch(self):
+        if self.app.source != "somafm":
+            return None
+        sid = self.app.current
+        req = urllib.request.Request(self.URL.format(sid),
+                                     headers={"User-Agent": "SomaBox/0.1 (prototype)"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            data = json.load(r)
+        songs = data.get("songs") if isinstance(data, dict) else data
+        if not isinstance(songs, list) or not songs or not isinstance(songs[0], dict):
+            return None
+        song = songs[0]
+        a = str(song.get("artist") or "").strip()
+        t = str(song.get("title") or "").strip()
+        if not (a or t):
+            return None
+        return sid, (f"{a} - {t}" if a else t)
+
+    def take(self):
+        got, self.result = self.result, None
+        return got
 
 
 # ── player (stub; mpv behind --audio) ───────────────────────────────────
@@ -311,52 +362,56 @@ class App:
         self.mode, self.deadline = "menu_sub", now + menu_idle()
 
     def _options(self, key):
-        """Enumerate a choice row by cycling step_value and reading value()."""
+        """Options come from the row definitions - nothing is probed."""
         if key == "source":
             return ["SomaFM", "AirPlay"]
-        if key not in ("view", "sort", "genre"):
-            return None                       # unknown, or (dac) not safe to probe
-        if key in self._opt_cache:
-            return self._opt_cache[key]
-        start, opts, steps = self.value(key), [], 0
-        try:
-            opts.append(start)
-            for _ in range(12):
-                self._step_value_base(key, 1); steps += 1
-                v = self.value(key)
-                if v == start:
-                    self._opt_cache[key] = opts
-                    return opts
-                if v not in opts:
-                    opts.append(v)
-        except Exception:
-            pass
-        for _ in range(steps):                # no clean cycle: rewind, give up
-            try:
-                self._step_value_base(key, -1)
-            except Exception:
-                break
-        return None
+        if key == "view":
+            return [LABEL.get(v, v) for v in VIEWS]
+        if key == "sort":
+            return [LABEL.get(v, v) for v in SORTS]
+        if key == "genre":
+            return list(self.genres())
+        return []
+
+    def set_choice(self, key, value):
+        """Apply a menu choice directly (no stepping) and persist it."""
+        if key == "view":
+            self.view = value
+            cfg.set("ui.view", value)
+            if value == "favorites":
+                self.sort = "starred"; cfg.set("ui.sort", "starred")
+            elif self.sort == "starred":
+                self.sort = "popularity"; cfg.set("ui.sort", "popularity")
+            if value == "genre" and not self.genre:
+                g = self.genres()
+                self.genre = g[0] if g else None
+                cfg.set("ui.genre", self.genre or "")
+            self.build_rows()
+        elif key == "sort":
+            self.sort = value; cfg.set("ui.sort", value)
+        elif key == "genre":
+            self.genre = value or None; cfg.set("ui.genre", value or "")
+        self.refresh()
 
     def apply_opt(self, now):
         sub = self.sub
-        if not sub:
+        if not sub or not sub.get("opts"):
             return
-        key, idx, n = sub["key"], sub["idx"], len(sub["opts"])
-        if key == "source":
-            self.set_source("airplay" if sub["opts"][idx] == "AirPlay" else "somafm", now)
-            self.sub, self.menu_from = None, None   # a source change closes the menu
+        key = sub["key"]
+        label = sub["opts"][max(0, min(sub["idx"], len(sub["opts"]) - 1))]
+        self.sub = None
+        if key == "source":                    # swap source -> straight to its screen
+            want = "airplay" if label == "AirPlay" else "somafm"
+            if want != self.source:
+                self.set_source(want, now)
+            self.menu_from, self.deadline = None, 0.0
             self.mode = "airplay" if self.source == "airplay" else "playing"
             return
+        raw = next((k for k, v in LABEL.items() if v == label), label)
         try:
-            if idx:
-                step = 1 if idx <= n - idx else -1
-                for _ in range(idx if step > 0 else n - idx):
-                    self._step_value_base(key, step)
-                self.refresh()
+            self.set_choice(key, raw)
         except Exception:
             pass
-        self.sub = None
         self.build_rows()
         self.mode, self.deadline = "menu_list", now + menu_idle()
 
@@ -608,8 +663,14 @@ def draw_nowplaying(d, app, now):
     for i, ln in enumerate(wrap(st["title"], font(30), wmax)):
         d.text((x0, 52 + i * 34), ln, font=font(30), fill=FG)
     d.text((x0, 100), f"{st['listeners']:,} listening", font=font(18, False), fill=DIM)
-    for i, ln in enumerate(wrap(st.get("listening") or "\u2014", font(22, False), wmax)):
-        d.text((x0, 138 + i * 28), ln, font=font(22, False), fill=FG)
+    artist, track = split_track(st.get("listening") or "")
+    y = 132
+    if artist:
+        for ln in wrap(artist, font(19, False), wmax, 1):
+            d.text((x0, y), ln, font=font(19, False), fill=DIM)
+        y += 28
+    for i, ln in enumerate(wrap(track or "\u2014", font(24), wmax)):
+        d.text((x0, y + i * 30), ln, font=font(24), fill=FG)
 
     if app.mode == "scrubbing":
         cur = next((s for s in app.list if s["id"] == app.current), None)
@@ -904,6 +965,8 @@ def main():
 
     app = App(load_stations(a.live), Player(a.audio))
     app.airplay = NP.NowPlaying()          # shairport-sync metadata pipe
+    poller = TrackPoller(app)
+    poller.start()
     presenter = SnapshotPresenter(a.snapshot) if a.snapshot else HdmiPresenter(a.scale)
 
     if a.evdev:
@@ -940,6 +1003,12 @@ def main():
             now = time.monotonic()
             if app.tick(now):
                 dirty = True
+            got = poller.take()
+            if got and got[0] == app.current:
+                st = next((x for x in app.stations if x["id"] == app.current), None)
+                if st and st.get("listening") != got[1]:
+                    st["listening"] = got[1]
+                    dirty = True
             if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit", "menu_sub"):
                 presenter.present(render(app, now), app.mode, now)
                 dirty = False
