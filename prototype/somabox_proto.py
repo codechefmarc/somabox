@@ -18,9 +18,10 @@ import argparse, json, os, select, sys, time, zlib
 from functools import lru_cache
 import nowplaying as NP
 import subprocess
+import io, queue, threading, urllib.request
 import threading, urllib.request
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config as C
@@ -75,6 +76,7 @@ def load_stations(live=False):
                          listeners=int(c.get("listeners") or 0),
                          featured=int(c.get("featured") or 0),
                          listening=str(c.get("lastPlaying") or ""),
+                         image=str(c.get("largeimage") or c.get("image") or ""),
                          stream=next((p["url"] for p in c.get("playlists", [])
                                       if p.get("format") == "aac"), ""))
                     for c in chans]
@@ -89,6 +91,108 @@ def sort_key(s, mode, star_order):
     if mode == "featured": return (s["featured"] or 99, s["title"].lower())
     if mode == "starred":  return (star_order.get(s["id"], 999),)
     return (-s["listeners"], s["title"].lower())
+
+
+# ── station artwork (channels.json largeimage, cached on disk) ──────────
+ART = 150                       # the tile is 150x150 in the 480x320 frame
+
+
+def _art_dir():
+    d = os.environ.get("SOMABOX_ART_DIR")
+    if d:
+        return d
+    try:
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        home = os.path.expanduser("~")
+    return os.path.join(home, ".cache", "somabox", "art")
+
+
+def _square(im):
+    """cover-fit to ARTxART, compositing transparency onto the panel colour."""
+    im = im.convert("RGBA")
+    bg = Image.new("RGBA", im.size, BG + (255,))
+    return ImageOps.fit(Image.alpha_composite(bg, im).convert("RGB"),
+                        (ART, ART), Image.LANCZOS)
+
+
+@lru_cache(maxsize=32)
+def _round_mask(size, radius):
+    if isinstance(size, (tuple, list)):        # art.size is (w, h)
+        size = min(size)
+    m = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, size - 1, size - 1), radius, fill=255)
+    return m
+
+
+class ArtCache:
+    """Station logos: fetched once in the background, decoded once, kept in ~/.cache."""
+
+    RETRY = 300.0                       # seconds before re-trying a failed download
+
+    def __init__(self, stations):
+        self.dir = _art_dir()
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+        except OSError:
+            self.dir = ""
+        self.urls = {s["id"]: (s.get("image") or "") for s in stations}
+        self.images = {}                # sid -> PIL.Image (ART x ART)
+        self._asked = {}                # sid -> time of the last fetch attempt
+        self._q = queue.Queue()
+        self._new = []                  # sids that landed since take()
+        self._lock = threading.Lock()
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def path(self, sid):
+        return os.path.join(self.dir, sid + ".png")
+
+    def get(self, sid):
+        """Image for a station, or None. Never blocks: a miss queues a download."""
+        im = self.images.get(sid)
+        if im is not None:
+            return im
+        if self.dir and os.path.exists(self.path(sid)):
+            try:
+                with Image.open(self.path(sid)) as f:
+                    im = f.convert("RGB")
+                with self._lock:
+                    self.images[sid] = im
+                return im
+            except Exception:
+                pass
+        url = self.urls.get(sid) or ""
+        asked = self._asked.get(sid)
+        if url and (asked is None or time.monotonic() - asked > self.RETRY):
+            self._asked[sid] = time.monotonic()
+            self._q.put((sid, url))
+        return None
+
+    def take(self):
+        """True once if anything landed since the previous call (drives a redraw)."""
+        with self._lock:
+            got, self._new = self._new, []
+        return bool(got)
+
+    def _worker(self):
+        while True:
+            sid, url = self._q.get()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "SomaBox/0.1 (prototype)"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    data = r.read()
+                with Image.open(io.BytesIO(data)) as f:
+                    im = _square(f)
+                with self._lock:
+                    self.images[sid] = im
+                    self._new.append(sid)
+                if self.dir:
+                    tmp = self.path(sid) + ".tmp"
+                    im.save(tmp, "PNG")
+                    os.replace(tmp, self.path(sid))
+            except Exception as e:
+                print(f"! artwork {sid}: {e}", file=sys.stderr)
 
 
 # ── status file the web page reads (no IPC, no SD writes) ───────────────
@@ -647,7 +751,7 @@ def wrap(text, fnt, maxw, maxlines=2):
     return out or [""]
 
 
-def draw_nowplaying(d, app, now):
+def draw_nowplaying(d, app, now, img=None):
     st = app.candidate()
     if not st:
         return
@@ -656,8 +760,16 @@ def draw_nowplaying(d, app, now):
     d.rounded_rectangle((W - bw - 14, 12, W - 14, 40), 8, fill=(34, 34, 44))
     d.text((W - 14 - bw / 2, 26), badge, font=f, fill=ACCENT, anchor="mm")
 
-    d.rounded_rectangle((14, 92, 164, 242), 14, fill=TILES[zlib.crc32(st["id"].encode()) % len(TILES)])
-    d.text((89, 167), "".join(w[0] for w in st["title"].split()[:2]).upper(), font=font(52), fill=(255, 255, 255), anchor="mm")
+    x0, y0, x1, y1 = 14, 92, 164, 242
+    cache = getattr(app, "art", None)
+    art = cache.get(st["id"]) if cache is not None else None
+    if art is not None and img is not None:
+        img.paste(art, (x0, y0), _round_mask(art.size[0], 14))
+    else:
+        d.rounded_rectangle((x0, y0, x1, y1), 14, fill=TILES[zlib.crc32(st["id"].encode()) % len(TILES)])
+        d.text(((x0 + x1) // 2, (y0 + y1) // 2),
+               "".join(w[0] for w in st["title"].split()[:2]).upper(),
+               font=font(52), fill=(255, 255, 255), anchor="mm")
 
     x0, wmax = 178, 288
     for i, ln in enumerate(wrap(st["title"], font(30), wmax)):
@@ -753,7 +865,7 @@ def render(app, now):
     elif app.mode == "menu_sub":
         draw_submenu(d, app, now)
     else:
-        draw_nowplaying(d, app, now)
+        draw_nowplaying(d, app, now, img)
         if getattr(app, "paused", False):
             d.text((W - 20, 24), "PAUSED", font=font(16), fill=ACCENT, anchor="ra")
     return img
@@ -965,6 +1077,7 @@ def main():
 
     app = App(load_stations(a.live), Player(a.audio))
     app.airplay = NP.NowPlaying()          # shairport-sync metadata pipe
+    app.art = ArtCache(app.stations)        # station logos, background fetch
     poller = TrackPoller(app)
     poller.start()
     presenter = SnapshotPresenter(a.snapshot) if a.snapshot else HdmiPresenter(a.scale)
@@ -1012,6 +1125,8 @@ def main():
             if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit", "menu_sub"):
                 presenter.present(render(app, now), app.mode, now)
                 dirty = False
+            if app.art.take():
+                dirty = True
             sig = (app.mode, app.current, app.view, app.sort)
             if sig != last_state:
                 publish_state(app)
