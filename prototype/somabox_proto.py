@@ -139,6 +139,7 @@ class ArtCache:
             self.dir = ""
         self.urls = {s["id"]: (s.get("image") or "") for s in stations}
         self.images = {}                # sid -> PIL.Image (ART x ART)
+        self._small = {}                # (sid, size) -> thumbnail
         self._asked = {}                # sid -> time of the last fetch attempt
         self._q = queue.Queue()
         self._new = []                  # sids that landed since take()
@@ -168,6 +169,17 @@ class ArtCache:
             self._asked[sid] = time.monotonic()
             self._q.put((sid, url))
         return None
+
+    def thumb(self, sid, size):
+        """Cached size x size logo copy, or None while it is still loading."""
+        im = self.get(sid)
+        if im is None:
+            return None
+        sm = self._small.get((sid, size))
+        if sm is None:
+            sm = im.resize((size, size), Image.LANCZOS)
+            self._small[(sid, size)] = sm
+        return sm
 
     def take(self):
         """True once if anything landed since the previous call (drives a redraw)."""
@@ -303,6 +315,7 @@ class App:
         self.mode = "playing"
         self.menu_from = None            # mode the menu was opened from
         self.paused = False
+        self._kids = []
         self.paused_at, self.dimmed = 0.0, False
         self.ap_paused_at = 0.0
         self._cd_sec = None
@@ -310,9 +323,12 @@ class App:
         self._opt_cache = {}
         self.suppress_until = 0.0        # ignore an AirPlay take-over until then
         self.list, self.idx = [], 0
-        self.current = stations[0]["id"] if stations else None
+        self.current = None              # set from the sorted list below, not the feed's first entry
         self.deadline, self.rows, self.row, self.backup = 0.0, [], 0, None
-        self.refresh()
+        self.refresh()                   # sorts by ui.view / ui.sort (popularity by default)
+        if self.list:                    # start on the top of the list
+            self.current = self.list[0]["id"]
+            self.idx = 0
         cfg.subscribe(self.on_config)
 
     # --- settings changed elsewhere (web page, `config.py set`, another process)
@@ -578,9 +594,11 @@ class App:
     def _dbus(self, member, background=True):
         cmd = ["dbus-send", "--system", "--print-reply", "--type=method_call",
                "--dest=" + self._DEST, self._OBJ, member]
+        self._kids = [k for k in getattr(self, "_kids", []) if k.poll() is None]
         try:
             if background:
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._kids.append(subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             else:
                 subprocess.run(cmd, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=1.5)
@@ -842,13 +860,88 @@ def draw_nowplaying(d, app, now, img=None):
     for i, ln in enumerate(wrap(track or "\u2014", font(24), wmax)):
         d.text((x0, y + i * 30), ln, font=font(24), fill=FG)
 
-    if app.mode == "scrubbing":
-        cur = next((s for s in app.list if s["id"] == app.current), None)
-        still = cur["title"] if cur else "\u2014"
-        p = max(0.0, min(1.0, 1 - (app.deadline - now) / dwell()))
-        d.text((14, 264), f"still playing \u00b7 {still}", font=font(16, False), fill=DIM)
-        d.rounded_rectangle((14, 292, W - 14, 302), 5, fill=(38, 38, 48))
-        d.rounded_rectangle((14, 292, 14 + int((W - 28) * p), 302), 5, fill=ACCENT)
+
+SCRUB_ROW, SCRUB_HDR, SCRUB_FTR = 60, 38, 42   # station selector geometry
+
+
+def _fit_title(text, fnt, maxw):
+    """Shorten with an ellipsis so a long station name stays on one line."""
+    if fnt.getlength(text) <= maxw:
+        return text
+    while text and fnt.getlength(text.rstrip() + "\u2026") > maxw:
+        text = text[:-1]
+    return text.rstrip() + "\u2026"
+
+
+def draw_scrubber(d, app, now, img=None):
+    """Station selector shown while turning (mode 'scrubbing').
+
+    Compact rows - small logo, channel name, listener count - with the active
+    view and sort in the header so the ordering is visible. Same dwell, press
+    to select, hold to cancel.
+    """
+    if not app.list:
+        d.text((W // 2, H // 2), "No stations", font=font(20), fill=DIM, anchor="mm")
+        return
+    n, idx = len(app.list), max(0, min(app.idx, len(app.list) - 1))
+
+    # header: active view on the left, sort and position on the right
+    view = LABEL.get(app.view, app.view)
+    if app.view == "genre" and app.genre:
+        view = "Genre \u00b7 " + app.genre
+    vf = font(16)
+    d.text((16, 12), view.upper(), font=vf, fill=ACCENT)
+    sort = LABEL.get(app.sort, app.sort)
+    if not (app.view == "favorites" and sort == "Starred"):
+        d.text((16 + vf.getlength(view.upper()) + 10, 14), "\u00b7 " + sort,
+               font=font(14, False), fill=DIM)
+    d.text((W - 16, 14), "%d / %d" % (idx + 1, n),
+           font=font(14, False), fill=DIM, anchor="ra")
+
+    vis = max(3, min(8, (H - SCRUB_HDR - SCRUB_FTR) // SCRUB_ROW))
+    top = max(0, min(idx - vis // 2, n - vis)) if n > vis else 0
+    cache = getattr(app, "art", None)
+    for row, i in enumerate(range(top, min(n, top + vis))):
+        st = app.list[i]
+        y = SCRUB_HDR + row * SCRUB_ROW
+        sel = (i == idx)
+        if sel:
+            d.rounded_rectangle((10, y - 2, W - 10, y + 51), 10, fill=(36, 36, 46))
+
+        tx, ty, size = 18, y + 2, 44
+        art = cache.thumb(st["id"], size) if cache is not None else None
+        if art is not None and img is not None:
+            img.paste(art, (tx, ty), _round_mask(size, 10))
+        else:
+            d.rounded_rectangle((tx, ty, tx + size, ty + size), 10,
+                                fill=TILES[zlib.crc32(st["id"].encode()) % len(TILES)])
+            d.text((tx + size // 2, ty + size // 2),
+                   "".join(w[0] for w in st["title"].split()[:2]).upper(),
+                   font=font(16), fill=(255, 255, 255), anchor="mm")
+
+        tfont = font(20 if sel else 19)
+        d.text((74, y + 4), _fit_title(st["title"], tfont, W - 74 - 54),
+               font=tfont, fill=ACCENT if sel else FG)
+        d.text((74, y + 30), f"{st['listeners']:,} listening",
+               font=font(13, False), fill=DIM)
+        if st["id"] in app.favs:
+            d.text((W - 26, y + 24), "\u2605", font=font(18), fill=ACCENT, anchor="mm")
+
+    if n > vis:                          # scrollbar: where we are in the whole list
+        zone = vis * SCRUB_ROW
+        th = max(18, zone * vis // n)
+        ty = SCRUB_HDR + (zone - th) * top // max(1, n - vis)
+        d.rounded_rectangle((W - 8, SCRUB_HDR, W - 4, SCRUB_HDR + zone), 2, fill=(34, 34, 42))
+        d.rounded_rectangle((W - 8, ty, W - 4, ty + th), 2, fill=(96, 98, 114))
+
+    cur = next((s for s in app.list if s["id"] == app.current), None)
+    still = cur["title"] if cur else "\u2014"
+    d.text((16, H - SCRUB_FTR + 6),
+           _fit_title("still playing \u00b7 " + still, font(14, False), W - 70),
+           font=font(14, False), fill=DIM)
+    p = max(0.0, min(1.0, 1 - (app.deadline - now) / dwell()))
+    d.rounded_rectangle((14, H - 12, W - 14, H - 4), 4, fill=(38, 38, 48))
+    d.rounded_rectangle((14, H - 12, 14 + int((W - 28) * p), H - 4), 4, fill=ACCENT)
 
 
 def draw_menu(d, app, now):
@@ -922,6 +1015,8 @@ def render(app, now):
         draw_menu(d, app, now)
     elif app.mode == "menu_sub":
         draw_submenu(d, app, now)
+    elif app.mode == "scrubbing":
+        draw_scrubber(d, app, now, img)
     else:
         draw_nowplaying(d, app, now, img)
     if getattr(app, "dimmed", False):
@@ -1108,6 +1203,8 @@ def main():
     def _sigterm(_s, _f):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _sigterm)
+    import faulthandler
+    faulthandler.register(signal.SIGUSR1, all_threads=True)   # kill -USR1 -> stacks
     global cfg
     p = argparse.ArgumentParser()
     p.add_argument("--live", action="store_true")
@@ -1159,51 +1256,60 @@ def main():
         src = ScriptDial(DEMO)
 
     dirty, last_state = True, None
+    live_prev = None
     try:
         while not _escape(src, presenter):
-            for tag in app.airplay.poll(0):          # metadata pipe -> state
-                dirty = True
-                if (tag in ("start", "conn") and app.mode != "airplay"
-                        and time.monotonic() >= app.suppress_until):
-                    if app.mode in ("playing", "scrubbing"):
-                        app.player.stop()            # AirPlay takes over
-                    app.source = "airplay"
-                    app.mode = "airplay"
-            now = time.monotonic()
-            for ev in src.poll(0.05):
-                dirty = True
-                if app.mode == "airplay":            # spin = next/prev, press = play/pause, hold = menu
-                    if ev == PRESS:   app.airplay_remote("PlayPause")
-                    elif ev == CW:    app.airplay_remote("Next")
-                    elif ev == CCW:   app.airplay_remote("Previous")
-                    elif ev == HOLD:
-                        app.open_menu(now, "airplay")
-                    continue
-                app.handle(ev, now)
-            now = time.monotonic()
-            now = time.monotonic()
-            if app.tick(now):
-                dirty = True
-            if app.dimmed:              # countdown ticks: force one redraw per second
-                sec = int(now)
-                if sec != app._cd_sec:
-                    app._cd_sec = sec
+            try:
+                for tag in app.airplay.poll(0):          # metadata pipe -> state
                     dirty = True
-            got = poller.take()
-            if got and got[0] == app.current:
-                st = next((x for x in app.stations if x["id"] == app.current), None)
-                if st and st.get("listening") != got[1]:
-                    st["listening"] = got[1]
+                    if (tag in ("start", "conn") and app.mode != "airplay"
+                            and time.monotonic() >= app.suppress_until):
+                        if app.mode in ("playing", "scrubbing"):
+                            app.player.stop()            # AirPlay takes over
+                        app.source = "airplay"
+                        app.mode = "airplay"
+                now = time.monotonic()
+                for ev in src.poll(0.05):
                     dirty = True
-            if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit", "menu_sub"):
-                presenter.present(render(app, now), app.mode, now)
-                dirty = False
-            if app.art.take():
+                    if app.mode == "airplay":            # spin = next/prev, press = play/pause, hold = menu
+                        if ev == PRESS:   app.airplay_remote("PlayPause")
+                        elif ev == CW:    app.airplay_remote("Next")
+                        elif ev == CCW:   app.airplay_remote("Previous")
+                        elif ev == HOLD:
+                            app.open_menu(now, "airplay")
+                        continue
+                    app.handle(ev, now)
+                now = time.monotonic()
+                if app.tick(now):
+                    dirty = True
+                if app.dimmed:              # countdown ticks: force one redraw per second
+                    sec = int(now)
+                    if sec != app._cd_sec:
+                        app._cd_sec = sec
+                        dirty = True
+                live = bool(getattr(app.airplay, "live", False))
+                if live != live_prev:
+                    live_prev, dirty = live, True        # Playing <-> idle flips
+                got = poller.take()
+                if got and got[0] == app.current:
+                    st = next((x for x in app.stations if x["id"] == app.current), None)
+                    if st and st.get("listening") != got[1]:
+                        st["listening"] = got[1]
+                        dirty = True
+                if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit", "menu_sub"):
+                    presenter.present(render(app, now), app.mode, now)
+                    dirty = False
+                if app.art.take():
+                    dirty = True
+                sig = (app.mode, app.current, app.view, app.sort)
+                if sig != last_state:
+                    publish_state(app)
+                    last_state = sig
+            except Exception:                # log + keep draining; never die mid-session
+                import traceback
+                traceback.print_exc()
                 dirty = True
-            sig = (app.mode, app.current, app.view, app.sort)
-            if sig != last_state:
-                publish_state(app)
-                last_state = sig
+                time.sleep(0.2)
             time.sleep(0.02)
     except KeyboardInterrupt:
         pass

@@ -27,6 +27,7 @@ pipe_name = "/tmp/shairport-sync-metadata"; } and a build with
 """
 from __future__ import annotations
 
+import hashlib
 import argparse
 import base64
 import functools
@@ -35,6 +36,8 @@ import plistlib
 import re
 import select
 import sys
+import threading
+import traceback
 import time
 from io import BytesIO
 
@@ -70,6 +73,15 @@ _DATA = re.compile(rb"<data[^>]*>(.*?)</data>", re.S)
 def _tag(h):
     """0x73736e63 -> 'ssnc'"""
     return bytes.fromhex(h.decode()).decode("ascii", "replace")
+
+
+def _b64(data):
+    """base64 text (what _parse_item returns on an undecodable payload) -> bytes."""
+    try:
+        t = re.sub(rb"\s+", b"", bytes(data))
+        return base64.b64decode(t + b"=" * (-len(t) % 4))
+    except Exception:
+        return b""
 
 
 def _parse_item(doc):
@@ -114,6 +126,9 @@ class NowPlaying:
         self.art = None                 # PIL.Image or None
         self.last_rx = 0.0
         self._fd, self._buf, self._art_key, self._retry_at = None, b"", None, 0.0
+        self._ino, self._live_at = None, 0.0
+        self._lock, self._tags = threading.Lock(), []
+        self._reader_started, self._stop = False, threading.Event()
 
     # -- pipe ------------------------------------------------------------
     def _open(self):
@@ -128,6 +143,19 @@ class NowPlaying:
             self._retry_at = now + 2.0      # pipe not there yet; try again later
             return False
         self._buf, self.connected = b"", True
+        try:
+            self._ino = os.stat(self.pipe).st_ino
+        except OSError:
+            self._ino = None
+        try:
+            # A cover is 120-240 KB of XML, far bigger than the 64 KiB default
+            # pipe: a write that fills it comes back short, the item loses its
+            # tail and the next <item> lands inside the data.
+            import fcntl
+            size = fcntl.fcntl(self._fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), 1 << 20)
+            print("# metadata pipe buffer %d bytes" % size, flush=True)
+        except Exception:
+            pass
         return True
 
     def close(self):
@@ -136,55 +164,115 @@ class NowPlaying:
                 os.close(self._fd)
             except OSError:
                 pass
-            self._fd, self.connected = None, False
+            self._fd, self.connected, self._ino = None, False, None
 
     def poll(self, timeout=0.0):
-        """Read whatever is on the pipe. Returns change tags, e.g. ['title']."""
+        """Change tags since the last call. A background reader drains the pipe.
+
+        The reader thread is deliberate: the metadata FIFO has to be drained
+        whatever the UI is doing, so a slow or wedged render can never cost the
+        session its metadata.
+        """
+        if not self._reader_started:
+            self._reader_started = True
+            threading.Thread(target=self._reader, daemon=True).start()
+        if timeout <= 0:
+            with self._lock:
+                out, self._tags = self._tags, []
+            return out
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if self._tags:
+                    out, self._tags = self._tags, []
+                    return out
+            if time.monotonic() >= deadline:
+                return []
+            time.sleep(0.01)
+
+    def _reader(self):
+        while not self._stop.is_set():
+            try:
+                for tag in self._pump(0.2):
+                    with self._lock:
+                        self._tags.append(tag)
+            except Exception:                    # never let one item kill the feed
+                traceback.print_exc()
+                self.close()
+                self._stop.wait(0.5)
+
+    def _pump(self, timeout=0.0):
+        """One read + parse pass over the pipe. Returns change tags."""
         out = []
         if self._fd is None and not self._open():
             return out
-        if not select.select([self._fd], [], [], timeout)[0]:
-            return out
-        try:
-            chunk = os.read(self._fd, 1 << 16)
-        except BlockingIOError:
-            return out
+        try:                                     # re-created/replaced FIFO -> reopen
+            ino = os.stat(self.pipe).st_ino
         except OSError:
             self.close()
             return out
-        if not chunk:
+        if self._ino is not None and ino != self._ino:
             self.close()
+            if not self._open():
+                return out
+        if not select.select([self._fd], [], [], timeout)[0]:
             return out
-        self._buf += chunk
+        for _ in range(64):                      # drain: empty the pipe, max 4 MB
+            try:
+                chunk = os.read(self._fd, 1 << 16)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.close()
+                return out
+            if not chunk:
+                self.close()
+                return out
+            self._buf += chunk
         while True:
             end = self._buf.find(b"</item>")
             if end < 0:
                 break
             start = self._buf.find(b"<item>")
-            if start < 0:
+            if start < 0 or start > end:         # stray bytes: drop and carry on
                 self._buf = self._buf[end + 7:]
                 continue
             doc, self._buf = self._buf[start:end + 7], self._buf[end + 7:]
-            item = _parse_item(doc)
-            if not item:
+            try:
+                item = _parse_item(doc)
+                if os.environ.get("SOMABOX_PIPE_DEBUG"):
+                    if item:
+                        print("item %s/%s %d bytes" % (item["type"], item["code"],
+                              len(item.get("data") or b"")), flush=True)
+                    else:
+                        print("unparsed %d bytes head=%r" % (len(doc), doc[:90]), flush=True)
+                if not item:
+                    print('! unparsed item %d bytes, head=%r' % (len(doc), doc[:90]),
+                          file=sys.stderr, flush=True)
+                    continue
+                if self.raw:
+                    d = item["data"]
+                    ref = d[:60] if len(d) < 200 else d[:40] + b"...(%d bytes)" % len(d)
+                    print(item["type"], item["code"], ref, flush=True)
+                tag = self.apply(item)
+            except Exception:
+                traceback.print_exc()
                 continue
-            if self.raw:
-                d = item["data"]
-                ref = d[:60] if len(d) < 200 else d[:40] + b"...(%d bytes)" % len(d)
-                print(item["type"], item["code"], ref, flush=True)
-            tag = self.apply(item)
             if tag:
                 out.append(tag)
-        if len(self._buf) > (8 << 20):       # runaway guard (artwork is base64'd)
+        if len(self._buf) > (8 << 20):           # runaway guard (artwork is base64'd)
             self._buf = b""
         return out
 
     # -- state -----------------------------------------------------------
     def clear(self):
-        """Forget the current track (session ended, or a new sender)."""
+        """Forget the current track (session ended, or a new sender).
+
+        The cover is kept on purpose: it is only drawn while a track or a live
+        stream exists, and senders never re-send a picture that has not changed.
+        """
         self.title = self.artist = self.album = self.genre = ""
         self.duration_ms, self.progress = 0, (0, 0, 0)
-        self.art, self._art_key = None, None
 
     _LIFECYCLE = ('start', 'end', 'disc', 'conn', 'pause', 'resume')
     _SIG_ATTRS = ('title', 'artist', 'album', 'active', 'paused', 'progress', 'client', 'sender')
@@ -197,16 +285,13 @@ class NowPlaying:
         """Drop no-op updates: shairport re-sends the block several times per track.
 
         Lifecycle tags are always forwarded so a take-over can't be swallowed.
-        A title change clears the previous cover, which would otherwise sit under
-        the new track until its PICT arrives.
+        The cover survives a title change: the picture travels separately from the
+        text and is not re-sent when it has not changed.
         """
-        before, title0, art0 = self._sig(), self.title, self.art
+        before, art0 = self._sig(), self.art
         tag = self._apply_raw(item)
         if self.art is not art0:
             self._art_ts = time.monotonic()          # fresh PICT in this item
-        elif (self.title != title0 and self.art is not None
-              and time.monotonic() - getattr(self, "_art_ts", 0.0) > 1.5):
-            self.art = None                           # stale cover, no new art for 1.5 s
         return tag if (tag in self._LIFECYCLE or self._sig() != before) else None
 
     def _apply_raw(self, item):
@@ -219,12 +304,18 @@ class NowPlaying:
 
         if typ == "core":
             if code == "minm":
+                if not text:                 # empty payload: keep what we have
+                    return None
                 self.title = text
                 return "title"
             if code == "asar":
+                if not text:                 # empty payload: keep what we have
+                    return None
                 self.artist = text
                 return "artist"
             if code == "asal":
+                if not text:                 # empty payload: keep what we have
+                    return None
                 self.album = text
                 return "album"
             if code == "asgn":
@@ -234,26 +325,36 @@ class NowPlaying:
             return None
         if typ != "ssnc":
             return None
+        if code in ("pbeg", "pffr", "phbt", "prgr", "arst", "abrt"):
+            self._live_at = time.monotonic()
+            if not self.paused and not self.active:
+                self.active = True
+                return "start"
         if code == "PICT":
             return self._set_art(data)
         if code in ("pbeg", "pres"):
             self.active, self.paused = True, False
             return "start"
         if code == "pend":
-            # end of a play *sequence* (buffer / track boundary), not the session:
-            # keep title/artist/art on screen; only disc / prmp wipe them
-            self.active, self.paused = False, False
+            # end of a play *sequence*: keep title/artist/art, and a pause stays a pause
+            self.active = False
             self._pend_at = time.monotonic()
             return "end"
         if code == "conn":
             self.client = text
             return "conn"
         if code == "disc":
-            self.client, self.active = "", False
-            self.clear()
+            # AirPlay 2 reports every client disconnect, including auxiliary
+            # connections that drop while audio is still flowing: only forget
+            # the track once the stream is actually quiet.
+            self.client = ""
+            if not self.live:
+                self.active = False
+                self.clear()
             return "disc"
         if code == "prmp":
-            self.clear()
+            if not self.live:
+                self.clear()
             return "preempt"
         if code == "snam":
             self.sender = text
@@ -272,21 +373,43 @@ class NowPlaying:
                 self.progress = tuple(_int(v) for v in p)
         return None
 
+    @property
+    def live(self):
+        """Audio is flowing: pbeg/active, or progress/stats items still arriving."""
+        if self.active:
+            return True
+        return self._live_at > 0 and time.monotonic() - self._live_at < 6.0
+
     def _set_art(self, data):
         if not data:
-            self.art, self._art_key = None, None
-            return "art"
-        key = (len(data), data[:32], data[-32:])
-        if key == self._art_key:              # same picture again
+            return None                       # empty PICT: keep the cover we have
+        key = hashlib.blake2b(data, digest_size=16).hexdigest()   # whole payload, not len+ends
+        if key == self._art_key and self.art is not None:
+            print("art same %s (%d bytes) skipped" % (key[:12], len(data)),
+                  file=sys.stderr, flush=True)
             return None
-        try:
-            im = Image.open(BytesIO(data))
-            im.load()                         # JPEG or PNG; let PIL decide
-        except Exception:
+        im = None
+        for raw in (data, _b64(data)):        # JPEG/PNG bytes, or base64 text as left by _parse_item
+            if not raw:
+                continue
+            try:
+                im = Image.open(BytesIO(raw))
+                im.load()
+                break
+            except Exception:
+                im = None
+        if im is None:
+            print("! art undecodable: %d bytes, head=%r" % (len(data), data[:12]),
+                  file=sys.stderr, flush=True)
             return None
         self.art, self._art_key = im.convert("RGB"), key
+        print("art %s %d bytes -> %dx%d" % (key[:12], len(data), self.art.width, self.art.height),
+              file=sys.stderr, flush=True)
+        try:                                   # keep the newest cover, for eyeballing
+            self.art.save("/tmp/somabox-art-last.jpg", "JPEG")
+        except Exception:
+            pass
         return "art"
-
 
 # -- rendering -----------------------------------------------------------
 @functools.lru_cache(maxsize=32)
@@ -362,7 +485,7 @@ def render_airplay(np, size=(W, H), placeholder=None):
     img = Image.new("RGB", (w, h), _BG)
     d = ImageDraw.Draw(img)
 
-    if np.art is not None and (_has_track(np) or np.active):
+    if np.art is not None and (_has_track(np) or getattr(np, "live", np.active)):
         tile = ImageOps.fit(np.art.convert("RGB"), (art, art), Image.LANCZOS)
     else:
         tile = _placeholder(art, placeholder)
@@ -383,7 +506,7 @@ def render_airplay(np, size=(W, H), placeholder=None):
                font=f_small, fill=_MUTED)
 
     y = pad + round(22 * k)
-    if (_has_track(np) or np.active):
+    if (_has_track(np) or getattr(np, "live", np.active)):
         for ln in (_wrap(d, np.title, f_title, colw, 3) or ["Untitled"]):
             d.text((x, y), ln, font=f_title, fill=_INK)
             y += round(27 * k)
@@ -402,7 +525,8 @@ def render_airplay(np, size=(W, H), placeholder=None):
 
     # status line under the artwork
     fy = h - pad - 12
-    fresh = np.active or (time.monotonic() - getattr(np, "_pend_at", 0.0) < 2.5)
+    fresh = (bool(getattr(np, "live", np.active))
+             or time.monotonic() - getattr(np, "_pend_at", 0.0) < 2.5)
     live = fresh and not np.paused
     d.ellipse([pad, fy + 3, pad + 8, fy + 11], fill=_ACCENT if live else _DIM)
     label = ("Paused" if np.paused else "Playing") if fresh else \
