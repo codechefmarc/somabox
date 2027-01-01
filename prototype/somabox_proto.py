@@ -299,7 +299,8 @@ class Player:
             print("\u25a0 stopped", flush=True)
 
 
-PAUSE_DIM, PAUSE_SLEEP, DIM_BLEND = 60.0, 30.0, 0.62   # paused -> dim -> standby
+PAUSE_DIM, PAUSE_SLEEP, DIM_BLEND = 60.0, 30.0, 0.62
+COUNTDOWN_BLEND = 0.10            # extra darkening while the standby countdown runs   # paused -> dim -> standby
 
 # ── the state machine ───────────────────────────────────────────────────
 class App:
@@ -786,14 +787,6 @@ class App:
             if dt >= PAUSE_DIM and not self.dimmed:
                 self.dimmed = True
                 return True
-        if self.mode == "scrubbing" and now >= self.deadline:
-            self.commit(now); return True
-        if self.mode == "menu_sub" and now >= self.deadline:
-            self.sub = None
-            self.mode, self.deadline = "menu_list", now + menu_idle()
-            return True
-        if self.mode in ("menu_list", "menu_edit") and now >= self.deadline:
-            self.close_menu(now); return True
         return False
 
 
@@ -924,9 +917,6 @@ def draw_scrubber(d, app, now, img=None):
     d.text((16, H - SCRUB_FTR + 6),
            _fit_title("still playing \u00b7 " + still, font(14, False), W - 70),
            font=font(14, False), fill=DIM)
-    p = max(0.0, min(1.0, 1 - (app.deadline - now) / dwell()))
-    d.rounded_rectangle((14, H - 12, W - 14, H - 4), 4, fill=(38, 38, 48))
-    d.rounded_rectangle((14, H - 12, 14 + int((W - 28) * p), H - 4), 4, fill=ACCENT)
 
 
 def draw_menu(d, app, now):
@@ -956,11 +946,6 @@ def draw_menu(d, app, now):
         cur = next((s for s in app.list if s["id"] == app.current), None)
         label = "playing: " + (cur["title"] if cur else "\u2014")
     d.text((20, 290), label, font=font(15, False), fill=DIM)
-    if app.mode == "menu_list":
-        p = max(0.0, min(1.0, 1 - (app.deadline - now) / menu_idle()))
-        d.rounded_rectangle((12, 308, W - 12, 313), 2, fill=(34, 34, 42))
-        d.rounded_rectangle((12, 308, 12 + int((W - 24) * p), 313), 2, fill=(70, 70, 86))
-
 
 def draw_submenu(d, app, now):
     sub = app.sub or {"key": "", "opts": [], "idx": 0}
@@ -984,36 +969,37 @@ def draw_submenu(d, app, now):
     if n > span:
         d.text((W - 20, 290), "%d/%d" % (sub["idx"] + 1, n),
                font=font(14, False), fill=DIM, anchor="ra")
-    p = max(0.0, min(1.0, 1 - (app.deadline - now) / menu_idle()))
-    d.rounded_rectangle((12, 308, W - 12, 313), 2, fill=(34, 34, 42))
-    d.rounded_rectangle((12, 308, 12 + int((W - 24) * p), 313), 2, fill=(70, 70, 86))
 
 
 def render(app, now):
     if app.mode == "airplay":                       # AirPlay owns the screen
-        return NP.render_airplay(app.airplay)
-    img = Image.new("RGB", (W, H), BG)
-    d = ImageDraw.Draw(img)
-    if app.mode == "standby":
-        d.rounded_rectangle((W // 2 - 60, H // 2 - 3, W // 2 + 60, H // 2 + 3), 3, fill=(40, 40, 50))
-    elif app.mode in ("menu_list", "menu_edit"):
-        draw_menu(d, app, now)
-    elif app.mode == "menu_sub":
-        draw_submenu(d, app, now)
-    elif app.mode == "scrubbing":
-        draw_scrubber(d, app, now, img)
+        img = NP.render_airplay(app.airplay)
     else:
-        draw_nowplaying(d, app, now, img)
+        img = Image.new("RGB", (W, H), BG)
+        d = ImageDraw.Draw(img)
+        if app.mode == "standby":
+            d.rounded_rectangle((W // 2 - 60, H // 2 - 3, W // 2 + 60, H // 2 + 3), 3, fill=(40, 40, 50))
+        elif app.mode in ("menu_list", "menu_edit"):
+            draw_menu(d, app, now)
+        elif app.mode == "menu_sub":
+            draw_submenu(d, app, now)
+        elif app.mode == "scrubbing":
+            draw_scrubber(d, app, now, img)
+        else:
+            draw_nowplaying(d, app, now, img)
+
+    age = app.pause_age(now)
     if getattr(app, "dimmed", False):
         img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), DIM_BLEND)
-    age = app.pause_age(now)
-    if age is not None:                 # drawn after the blend so it stays legible
-        d = ImageDraw.Draw(img)
-        if app.dimmed:
-            d.text((W - 20, 24), "standby in %ds" % max(0, int(PAUSE_DIM + PAUSE_SLEEP - age)),
-                   font=font(14, False), fill=DIM, anchor="ra")
+        if age is not None:                         # standby countdown: darker, and always on top
+            img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), COUNTDOWN_BLEND)
+            d = ImageDraw.Draw(img)
+            txt, f = "standby in %ds" % max(0, int(PAUSE_DIM + PAUSE_SLEEP - age)), font(15)
+            bw = d.textlength(txt, font=f) + 24
+            x0 = W - 14 - bw
+            d.rounded_rectangle((x0, 12, W - 14, 40), 8, fill=(18, 18, 24))
+            d.text(((x0 + W - 14) / 2, 26), txt, font=f, fill=ACCENT, anchor="mm")
     return img
-
 
 # ── presenters ──────────────────────────────────────────────────────────
 class SnapshotPresenter:
@@ -1180,6 +1166,9 @@ def _escape(src, presenter):
     return False
 
 
+_HB = [0.0]                       # last watchdog heartbeat write (monotonic s)
+
+
 def main():
     os.environ.setdefault("SDL_NO_SIGNAL_HANDLERS", "1")   # otherwise SDL2 eats Ctrl-C into an unread SDL_QUIT
     import signal
@@ -1294,6 +1283,15 @@ def main():
                 traceback.print_exc()
                 dirty = True
                 time.sleep(0.2)
+            if now - _HB[0] > 1.0:                 # watchdog heartbeat (tmpfs, no SD wear)
+                _HB[0] = now
+                try:
+                    os.makedirs("/run/somabox", exist_ok=True)
+                    with open("/run/somabox/heartbeat", "w") as f:
+                        f.write("%.0f\n" % time.clock_gettime(time.CLOCK_BOOTTIME))
+                except Exception:
+                    pass
+
             time.sleep(0.02)
     except KeyboardInterrupt:
         pass
