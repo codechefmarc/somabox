@@ -828,37 +828,22 @@ def wrap(text, fnt, maxw, maxlines=2):
 
 
 def draw_nowplaying(d, app, now, img=None):
+    """SomaFM now-playing card - the same NP.draw_card layout as AirPlay:
+    artwork left with the station name underneath, title/artist right,
+    status + listener count bottom-left, SOMA badge bottom-right."""
     st = app.candidate()
-    if not st:
+    if not st or img is None:
         return
-    badge, f = LABEL[app.source], font(15)
-    bw = f.getlength(badge) + 22
-    d.rounded_rectangle((W - bw - 14, 12, W - 14, 40), 8, fill=(34, 34, 44))
-    d.text((W - 14 - bw / 2, 26), badge, font=f, fill=ACCENT, anchor="mm")
-
-    x0, y0, x1, y1 = 14, 92, 164, 242
     cache = getattr(app, "art", None)
     art = cache.get(st["id"]) if cache is not None else None
-    if art is not None and img is not None:
-        img.paste(art, (x0, y0), _round_mask(art.size[0], 14))
-    else:
-        d.rounded_rectangle((x0, y0, x1, y1), 14, fill=TILES[zlib.crc32(st["id"].encode()) % len(TILES)])
-        d.text(((x0 + x1) // 2, (y0 + y1) // 2),
-               "".join(w[0] for w in st["title"].split()[:2]).upper(),
-               font=font(52), fill=(255, 255, 255), anchor="mm")
-
-    x0, wmax = 178, 288
-    for i, ln in enumerate(wrap(st["title"], font(30), wmax)):
-        d.text((x0, 52 + i * 34), ln, font=font(30), fill=FG)
-    d.text((x0, 100), f"{st['listeners']:,} listening", font=font(18, False), fill=DIM)
     artist, track = split_track(st.get("listening") or "")
-    y = 132
-    if artist:
-        for ln in wrap(artist, font(19, False), wmax, 1):
-            d.text((x0, y), ln, font=font(19, False), fill=DIM)
-        y += 28
-    for i, ln in enumerate(wrap(track or "\u2014", font(24), wmax)):
-        d.text((x0, y + i * 30), ln, font=font(24), fill=FG)
+    paused = bool(getattr(app, "paused", False))
+    NP.draw_card(img, "SOMA", art,
+                 title=track or "\u2014", artist=artist or "", album="",
+                 sub=st["title"],
+                 status="Paused" if paused else "Playing",
+                 live=not paused,
+                 listeners=st["listeners"])
 
 
 SCRUB_ROW, SCRUB_HDR, SCRUB_FTR = 60, 38, 42   # station selector geometry
@@ -1024,9 +1009,8 @@ def render(app, now):
     age = app.pause_age(now)
     if age is not None:                 # drawn after the blend so it stays legible
         d = ImageDraw.Draw(img)
-        d.text((W - 20, 24), "PAUSED", font=font(16), fill=ACCENT, anchor="ra")
         if app.dimmed:
-            d.text((W - 20, 46), "standby in %ds" % max(0, int(PAUSE_DIM + PAUSE_SLEEP - age)),
+            d.text((W - 20, 24), "standby in %ds" % max(0, int(PAUSE_DIM + PAUSE_SLEEP - age)),
                    font=font(14, False), fill=DIM, anchor="ra")
     return img
 

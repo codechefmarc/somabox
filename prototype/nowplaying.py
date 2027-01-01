@@ -472,66 +472,90 @@ def _has_track(np):
     return bool(np.title or np.artist or np.album or np.art is not None)
 
 
-def render_airplay(np, size=(W, H), placeholder=None):
-    """480x320 AirPlay screen: square cover left, title/artist/album right.
+CARD_PAD, CARD_ART = 16, 150
+CARD_X = CARD_PAD + CARD_ART + CARD_PAD          # right column x = 182
+CARD_W = W - CARD_X - CARD_PAD                   # right column width = 282
 
-    placeholder: image or path used instead of the generated note tile when
-    there is no artwork (draw at 448x448 for the shipped layout).
+
+def _person(d, x, y, col):
+    """Tiny 'listeners' glyph: head + shoulders, text height."""
+    d.ellipse([x + 2, y + 1, x + 8, y + 7], fill=col)
+    d.pieslice([x - 1, y + 6, x + 11, y + 22], 180, 360, fill=col)
+
+
+def draw_card(img, badge, art=None, *, title="", artist="", album="",
+              sub="", status="", live=False, listeners=None, placeholder=None):
+    """Unified now-playing card for SomaFM and AirPlay.
+
+    Left: artwork (150x150, both sources), optional sub-line underneath
+    (station name on SomaFM, sender on AirPlay). Right: title / artist /
+    album. Bottom-left: status dot + text, then person glyph + listener count
+    when known. Bottom-right: source badge, same round-rect on both screens.
     """
-    w, h = size
-    k = h / 320.0
-    pad, art = round(16 * k), round(224 * k)
-
-    img = Image.new("RGB", (w, h), _BG)
+    w, h = img.size
     d = ImageDraw.Draw(img)
+    a = CARD_ART
 
-    if np.art is not None and (_has_track(np) or getattr(np, "live", np.active)):
-        tile = ImageOps.fit(np.art.convert("RGB"), (art, art), Image.LANCZOS)
+    if art is not None:
+        tile = ImageOps.fit(art.convert("RGB"), (a, a), Image.LANCZOS)
     else:
-        tile = _placeholder(art, placeholder)
-    img.paste(tile, (pad, pad))
+        tile = _placeholder(a, placeholder)
+    mask = Image.new("L", (a, a), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, a - 1, a - 1), 14, fill=255)
+    img.paste(tile, (CARD_PAD, CARD_PAD), mask)
 
-    x, colw = pad + art + pad, w - (pad + art + pad) - pad
+    if sub:
+        sf = _font(14)
+        for i, ln in enumerate(_wrap(d, sub, sf, a, 2)):
+            d.text((CARD_PAD, CARD_PAD + a + 8 + i * 18), ln, font=sf, fill=_MUTED)
 
-    f_eyebrow = _font(max(10, round(11 * k)), bold=True)
-    f_small = _font(max(10, round(12 * k)))
-    f_title = _font(max(15, round(23 * k)), bold=True)
-    f_artist = _font(max(13, round(18 * k)))
-    f_album = _font(max(11, round(15 * k)))
+    f_t, f_a, f_l = _font(26, True), _font(20), _font(15)
+    y = CARD_PAD - 4
+    for ln in _wrap(d, title or "", f_t, CARD_W, 3):
+        d.text((CARD_X, y), ln, font=f_t, fill=_INK)
+        y += 31
+    if artist:
+        y += 2
+        for ln in _wrap(d, artist, f_a, CARD_W, 2):
+            d.text((CARD_X, y), ln, font=f_a, fill=_MUTED)
+            y += 25
+    if album:
+        y += 2
+        for ln in _wrap(d, album, f_l, CARD_W, 2):
+            d.text((CARD_X, y), ln, font=f_l, fill=_DIM)
+            y += 19
 
-    d.text((x, pad), "AIRPLAY", font=f_eyebrow, fill=_ACCENT)
-    if np.sender:
-        sx = x + d.textlength("AIRPLAY", font=f_eyebrow) + 8
-        d.text((sx, pad), _clip(d, np.sender, f_small, w - pad - sx),
-               font=f_small, fill=_MUTED)
+    fy = h - 34                                    # status row, bottom-left
+    d.ellipse([CARD_PAD, fy + 4, CARD_PAD + 8, fy + 12], fill=_ACCENT if live else _DIM)
+    f_s = _font(14)
+    d.text((CARD_PAD + 14, fy), status, font=f_s, fill=_MUTED if live else _DIM)
+    if listeners is not None:
+        lx = CARD_PAD + 14 + int(d.textlength(status, font=f_s)) + 18
+        _person(d, lx, fy + 1, _DIM)
+        d.text((lx + 15, fy), f"{listeners:,}", font=f_s, fill=_DIM)
 
-    y = pad + round(22 * k)
-    if (_has_track(np) or getattr(np, "live", np.active)):
-        for ln in (_wrap(d, np.title, f_title, colw, 3) or ["Untitled"]):
-            d.text((x, y), ln, font=f_title, fill=_INK)
-            y += round(27 * k)
-        y += round(6 * k)
-        for ln in _wrap(d, np.artist, f_artist, colw, 2):
-            d.text((x, y), ln, font=f_artist, fill=_MUTED)
-            y += round(23 * k)
-        y += round(2 * k)
-        for ln in _wrap(d, np.album, f_album, colw, 1):
-            d.text((x, y), ln, font=f_album, fill=_DIM)
-    else:
-        d.text((x, y), "Nothing playing", font=f_title, fill=_MUTED)
-        y += round(30 * k)
-        sub = np.sender or "Connect from a phone or computer"
-        d.text((x, y), _clip(d, sub, f_album, colw), font=f_album, fill=_DIM)
+    bf = _font(15, True)                           # source badge, bottom-right
+    bw = d.textlength(badge, font=bf) + 22
+    d.rounded_rectangle((w - bw - 14, h - 42, w - 14, h - 12), 8, fill=(34, 34, 44))
+    d.text((w - 14 - bw / 2, h - 27), badge, font=bf, fill=_ACCENT, anchor="mm")
 
-    # status line under the artwork
-    fy = h - pad - 12
-    fresh = (bool(getattr(np, "live", np.active))
-             or time.monotonic() - getattr(np, "_pend_at", 0.0) < 2.5)
+
+def render_airplay(np, size=(W, H), placeholder=None):
+    """AirPlay screen - identical card to SomaFM (draw_card)."""
+    img = Image.new("RGB", size, _BG)
+    fresh = np.active or (time.monotonic() - getattr(np, "_pend_at", 0.0) < 2.5)
     live = fresh and not np.paused
-    d.ellipse([pad, fy + 3, pad + 8, fy + 11], fill=_ACCENT if live else _DIM)
-    label = ("Paused" if np.paused else "Playing") if fresh else \
-            ("Connected, idle" if np.client else "No session")
-    d.text((pad + 14, fy), label, font=f_small, fill=_MUTED if fresh else _DIM)
+    status = (("Paused" if np.paused else "Playing") if fresh
+              else ("Connected, idle" if np.client else "No session"))
+
+    has = _has_track(np) or np.active
+    draw_card(img, "AIRPLAY",
+              np.art if (np.art is not None and has) else None,
+              title=(np.title or "Untitled") if has else "Nothing playing",
+              artist=(np.artist or "") if has else (np.sender or "Connect from a phone or computer"),
+              album=(np.album or "") if has else "",
+              sub=(np.sender or "") if has else "",
+              status=status, live=live, placeholder=placeholder)
     return img
 
 
