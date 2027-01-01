@@ -231,31 +231,6 @@ def test_favorites_view_uses_starred_sort():
 
 
 # ── state machine ───────────────────────────────────────────────────────
-def test_scrub_never_auto_commits():
-    """No dwell: the selection waits for a press, however long you leave it."""
-    a = app()
-    a.mode, now = "playing", 1000.0
-    start = a.current
-    a.handle(SM.CW, now)
-    assert a.mode == "scrubbing"
-    moved = a.candidate()["id"]
-    assert moved != start
-    for dt in (1.0, 5.0, 60.0):
-        assert a.tick(now + dt) is False
-        assert a.mode == "scrubbing" and a.current == start
-    a.handle(SM.PRESS, now + 60.0)
-    assert a.mode == "playing" and a.current == moved
-
-
-def test_menu_never_auto_closes():
-    a = app()
-    a.mode, now = "playing", 1000.0
-    a.handle(SM.HOLD, now)
-    assert a.mode in ("menu_list", "menu_edit")
-    assert a.tick(now + 600.0) is False
-    assert a.mode in ("menu_list", "menu_edit")
-
-
 def test_countdown_badge_on_top():
     """Dimmed + paused: the countdown badge must be drawn over the title."""
     a = app()
@@ -385,6 +360,72 @@ def test_heartbeat_wired():
     src = (ROOT / "prototype" / "somabox_proto.py").read_text()
     assert "/run/somabox/heartbeat" in src
     assert "clock_gettime" in src, "heartbeat must use CLOCK_BOOTTIME (matches /proc/uptime)"
+
+
+def test_prev_track_on_title_change():
+    np = NP.NowPlaying()
+    np.apply({"type": "core", "code": "minm", "data": b"First"})
+    np.apply({"type": "core", "code": "asar", "data": b"Artist 1"})
+    np._artist_at -= 60.0            # that track played for a while
+    np.apply({"type": "core", "code": "minm", "data": b"Second"})
+    assert (np.prev_title, np.prev_artist) == ("First", "Artist 1")
+
+
+def test_prev_artist_when_asar_comes_first():
+    """iOS pushes asar before minm: the outgoing artist is the one it replaced."""
+    np = NP.NowPlaying()
+    np.apply({"type": "core", "code": "minm", "data": b"First"})
+    np.apply({"type": "core", "code": "asar", "data": b"Artist 1"})
+    np._artist_at -= 60.0
+    np.apply({"type": "core", "code": "asar", "data": b"Artist 2"})   # next track's artist first
+    np.apply({"type": "core", "code": "minm", "data": b"Second"})
+    assert (np.title, np.artist) == ("Second", "Artist 2")
+    assert (np.prev_title, np.prev_artist) == ("First", "Artist 1")
+
+
+def test_card_draws_prev_and_eyebrows():
+    img = Image.new("RGB", (480, 320), (13, 13, 17))
+    NP.draw_card(img, "AIRPLAY", None, title="T", artist="A", album="L",
+                 sub="iPhone", status="Playing", live=True,
+                 prev_title="Old", prev_artist="Older")
+    assert img.size == (480, 320)
+
+
+def test_scrub_timeout_cancels_without_switching():
+    """Silence for IDLE_BACK returns to Now Playing, current station untouched."""
+    a = app()
+    a.mode, now = "playing", 1000.0
+    start = a.current
+    a.handle(SM.CW, now)
+    moved = a.candidate()["id"]
+    assert moved != start and a.mode == "scrubbing"
+    assert a.tick(now + SM.IDLE_BACK - 1.0) is False
+    assert a.mode == "scrubbing"
+    assert a.tick(now + SM.IDLE_BACK + 0.5) is True
+    assert a.mode != "scrubbing"
+    assert a.current == start, "timeout must not commit the selection"
+
+
+def test_scrub_still_commits_on_press():
+    a = app()
+    a.mode, now = "playing", 1000.0
+    start = a.current
+    a.handle(SM.CW, now)
+    moved = a.candidate()["id"]
+    a.tick(now + SM.IDLE_BACK - 1.0)          # still waiting, no timeout
+    a.handle(SM.PRESS, now + SM.IDLE_BACK - 0.5)
+    assert a.mode == "playing" and a.current == moved
+
+
+def test_menu_timeout_returns_to_nowplaying():
+    a = app()
+    a.mode, now = "playing", 1000.0
+    a.handle(SM.HOLD, now)
+    assert a.mode in ("menu_list", "menu_edit")
+    assert a.tick(now + SM.IDLE_BACK - 1.0) is False
+    assert a.tick(now + SM.IDLE_BACK + 0.5) is True
+    assert a.mode != "menu_list" and a.mode != "menu_edit"
+
 
 
 if __name__ == "__main__":

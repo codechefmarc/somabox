@@ -30,6 +30,8 @@ cfg = None                      # created in main(); honours --settings / $SOMAB
 
 
 def dwell():      return cfg.get("ui.dwell_ms") / 1000.0
+
+IDLE_BACK = 30.0                # silent return to Now Playing (never commits)
 def long_press(): return cfg.get("ui.long_press_ms") / 1000.0
 def menu_idle():  return cfg.get("ui.menu_idle_s")
 
@@ -46,7 +48,7 @@ SORTS = ("popularity", "az", "genre", "featured", "starred")
 VIEWS = ("all", "favorites", "genre")
 LABEL = {"all": "All", "favorites": "Favorites", "genre": "Genre",
          "popularity": "Popularity", "az": "A\u2013Z", "featured": "Featured",
-         "starred": "Starred", "somafm": "SOMA", "airplay": "AIRPLAY"}
+         "starred": "Starred", "somafm": "SomaFM", "airplay": "AIRPLAY"}
 
 FIXTURE = [
     dict(id="groovesalad", title="Groove Salad", genre="ambient|electronic", listeners=1552, featured=0, listening="Kalabi - Inside The Sun"),
@@ -326,6 +328,8 @@ class App:
         self.list, self.idx = [], 0
         self.current = None              # set from the sorted list below, not the feed's first entry
         self.deadline, self.rows, self.row, self.backup = 0.0, [], 0, None
+        self.last_input = 0.0                    # last knob event, for IDLE_BACK
+        self.prev_track, self.prev_artist = "", ""     # card "Previous track"
         self.refresh()                   # sorts by ui.view / ui.sort (popularity by default)
         if self.list:                    # start on the top of the list
             self.current = self.list[0]["id"]
@@ -379,6 +383,12 @@ class App:
             except OSError:
                 continue
 
+    def note_track(self, listening):
+        """A new track on the current station: keep the outgoing one for the card."""
+        artist, title = split_track(listening or "")
+        if title:
+            self.prev_track, self.prev_artist = title, artist
+
     def toggle_fav(self):
         if self.current in self.favs:
             self.favs.remove(self.current)
@@ -415,7 +425,10 @@ class App:
     def commit(self, now):
         st = self.candidate()
         if st and st["id"] != self.current:
-            self.current = st["id"]
+            old = next((x for x in self.stations if x["id"] == self.current), None)
+            if old and old.get("listening"):
+                self.note_track(old["listening"])
+            self.current, self.deadline = st["id"], 0.0
             self.player.play(st)
         self.mode = "playing"
 
@@ -428,12 +441,48 @@ class App:
             self._dbus("org.gnome.ShairportSync.DropSession")
 
     def wake(self, now):
+        self.poke_listeners()            # standby -> wake: counts may be hours old
         self.ap_paused_at, self.dimmed = 0.0, False
         if self.source == "airplay":
             self.mode = "airplay"
             return
         self.mode = "playing"
         self._resume_somafm()            # standby stopped mpv; start it again
+
+    def poke_listeners(self, min_gap=300.0):
+        """Refresh listener counts from channels.json, in the background.
+        At most one request per `min_gap` seconds (wake is the trigger; the
+        main loop picks the result up via self.listener_dirty)."""
+        now = time.monotonic()
+        if now - getattr(self, "_listeners_at", 0.0) < min_gap:
+            return
+        self._listeners_at = now
+
+        def go():
+            try:
+                req = urllib.request.Request(
+                    "https://somafm.com/channels.json",
+                    headers={"User-Agent": "SomaBox/0.1 (prototype)"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    chans = json.load(r).get("channels") or []
+                by_id = {str(c.get("id")): c.get("listeners") for c in chans
+                         if isinstance(c, dict) and c.get("id")}
+                changed = False
+                for st in self.stations:
+                    v = by_id.get(st["id"])
+                    if v is None or str(v).strip() == "":
+                        continue
+                    try:
+                        n = int(str(v).replace(",", "").strip())
+                    except ValueError:
+                        continue
+                    if n != st["listeners"]:
+                        st["listeners"], changed = n, True
+                if changed:
+                    self.listener_dirty = True       # main loop redraws
+            except Exception:
+                pass                              # offline: keep the old numbers
+        threading.Thread(target=go, daemon=True).start()
 
     # --- menu
     def genres(self):
@@ -669,6 +718,7 @@ class App:
 
     # --- events
     def handle(self, ev, now):
+        self.last_input = now
         m = self.mode
         if m == "standby":
             if ev in (PRESS, HOLD):
@@ -764,6 +814,19 @@ class App:
         return None
 
     def tick(self, now):
+        # 30 s of silence in any selector/menu -> back to Now Playing.  A
+        # timeout is a cancel: it never commits.  Only PRESS switches station.
+        if self.mode in ("scrubbing", "menu_sub", "menu_list", "menu_edit"):
+            if not self.last_input:             # entered without a knob event
+                self.last_input = now
+                return False
+            if now - self.last_input >= IDLE_BACK:
+                self.sub, self.menu_from, self.deadline = None, None, 0.0
+                ids = [x["id"] for x in self.list]
+                if self.current in ids:
+                    self.idx = ids.index(self.current)
+                self.mode = "airplay" if self.source == "airplay" else "playing"
+                return True
         if self.mode == "airplay":              # phone paused: same 60 s / 30 s ladder
             if getattr(self.airplay, "paused", False):
                 if not self.ap_paused_at:
@@ -831,12 +894,14 @@ def draw_nowplaying(d, app, now, img=None):
     art = cache.get(st["id"]) if cache is not None else None
     artist, track = split_track(st.get("listening") or "")
     paused = bool(getattr(app, "paused", False))
-    NP.draw_card(img, "SOMA", art,
+    NP.draw_card(img, "SomaFM Live", art,
                  title=track or "\u2014", artist=artist or "", album="",
                  sub=st["title"],
                  status="Paused" if paused else "Playing",
                  live=not paused,
-                 listeners=st["listeners"])
+                 listeners=st["listeners"],
+                 prev_title=getattr(app, "prev_track", ""),
+                 prev_artist=getattr(app, "prev_artist", ""))
 
 
 SCRUB_ROW, SCRUB_HDR, SCRUB_FTR = 60, 38, 42   # station selector geometry
@@ -1267,6 +1332,7 @@ def main():
                 if got and got[0] == app.current:
                     st = next((x for x in app.stations if x["id"] == app.current), None)
                     if st and st.get("listening") != got[1]:
+                        app.note_track(st.get("listening") or "")
                         st["listening"] = got[1]
                         dirty = True
                 if dirty or app.mode in ("scrubbing", "menu_list", "menu_edit", "menu_sub"):
@@ -1274,6 +1340,8 @@ def main():
                     dirty = False
                 if app.art.take():
                     dirty = True
+                if getattr(app, "listener_dirty", False):
+                    app.listener_dirty, dirty = False, True
                 sig = (app.mode, app.current, app.view, app.sort)
                 if sig != last_state:
                     publish_state(app)

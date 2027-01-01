@@ -121,6 +121,8 @@ class NowPlaying:
         self.sender = ""                # ssnc/snam  (e.g. "iPhone")
         self.model = ""                 # ssnc/cmod  (e.g. "iPhone14,2")
         self.title = self.artist = self.album = self.genre = ""
+        self.prev_title = self.prev_artist = ""     # outgoing track
+        self._artist_prev, self._artist_at = "", 0.0  # artist before the last change, when
         self.duration_ms = 0
         self.progress = (0, 0, 0)       # raw start/current/end rtptime (ssnc/prgr)
         self.art = None                 # PIL.Image or None
@@ -275,7 +277,8 @@ class NowPlaying:
         self.duration_ms, self.progress = 0, (0, 0, 0)
 
     _LIFECYCLE = ('start', 'end', 'disc', 'conn', 'pause', 'resume')
-    _SIG_ATTRS = ('title', 'artist', 'album', 'active', 'paused', 'progress', 'client', 'sender')
+    _SIG_ATTRS = ('title', 'artist', 'album', 'prev_title', 'prev_artist',
+                  'active', 'paused', 'progress', 'client', 'sender')
 
     def _sig(self):
         return (*(getattr(self, a, None) for a in self._SIG_ATTRS),
@@ -289,9 +292,26 @@ class NowPlaying:
         text and is not re-sent when it has not changed.
         """
         before, art0 = self._sig(), self.art
+        title0, artist0 = self.title, self.artist
         tag = self._apply_raw(item)
+        now = time.monotonic()
         if self.art is not art0:
-            self._art_ts = time.monotonic()          # fresh PICT in this item
+            self._art_ts = now                       # fresh PICT in this item
+        if self.artist != artist0:                   # artist moved: keep what it replaced
+            self._artist_prev, self._artist_at = artist0, now
+        if self.title and self.title != title0:      # new track: keep the outgoing one
+            if not title0:                           # first track of a session
+                self.prev_title = self.prev_artist = ""
+            else:
+                # iOS sends asar before minm, so by the time the title flips
+                # self.artist is already the NEW track's.  An artist change
+                # within 2 s of the flip is the incoming track's: the outgoing
+                # artist is the value it replaced.
+                pa = artist0
+                if self._artist_at and now - self._artist_at < 2.0:
+                    pa = self._artist_prev
+                self.prev_title, self.prev_artist = title0, pa
+                self._artist_at = 0.0
         return tag if (tag in self._LIFECYCLE or self._sig() != before) else None
 
     def _apply_raw(self, item):
@@ -483,8 +503,14 @@ def _person(d, x, y, col):
     d.pieslice([x - 1, y + 6, x + 11, y + 22], 180, 360, fill=col)
 
 
+def _spaced(s):
+    """Eyebrow heading: one space between characters (manual tracking)."""
+    return " ".join(s)
+
+
 def draw_card(img, badge, art=None, *, title="", artist="", album="",
-              sub="", status="", live=False, listeners=None, placeholder=None):
+              sub="", status="", live=False, listeners=None, placeholder=None,
+              prev_title="", prev_artist="", eyebrow="NOW PLAYING"):
     """Unified now-playing card for SomaFM and AirPlay.
 
     Left: artwork (150x150, both sources), optional sub-line underneath
@@ -509,8 +535,11 @@ def draw_card(img, badge, art=None, *, title="", artist="", album="",
         for i, ln in enumerate(_wrap(d, sub, sf, a, 2)):
             d.text((CARD_PAD, CARD_PAD + a + 8 + i * 18), ln, font=sf, fill=_MUTED)
 
-    f_t, f_a, f_l = _font(26, True), _font(20), _font(15)
-    y = CARD_PAD - 4
+    f_t, f_a, f_l, f_e = _font(26, True), _font(20), _font(15), _font(12)
+    y = CARD_PAD - 8
+    if eyebrow:
+        d.text((CARD_X, y), _spaced(eyebrow), font=f_e, fill=_DIM)
+        y += 16
     for ln in _wrap(d, title or "", f_t, CARD_W, 3):
         d.text((CARD_X, y), ln, font=f_t, fill=_INK)
         y += 31
@@ -524,6 +553,14 @@ def draw_card(img, badge, art=None, *, title="", artist="", album="",
         for ln in _wrap(d, album, f_l, CARD_W, 2):
             d.text((CARD_X, y), ln, font=f_l, fill=_DIM)
             y += 19
+    if prev_title:
+        y += 10
+        d.line((CARD_X, y, CARD_X + 120, y), fill=(52, 54, 64), width=1)
+        y += 10
+        d.text((CARD_X, y), _spaced("PREVIOUS TRACK"), font=f_e, fill=_DIM)
+        y += 16
+        prev = prev_title if not prev_artist else "%s \u2014 %s" % (prev_artist, prev_title)
+        d.text((CARD_X, y), _clip(d, prev, f_l, CARD_W), font=f_l, fill=_DIM)
 
     fy = h - 34                                    # status row, bottom-left
     d.ellipse([CARD_PAD, fy + 4, CARD_PAD + 8, fy + 12], fill=_ACCENT if live else _DIM)
@@ -549,13 +586,16 @@ def render_airplay(np, size=(W, H), placeholder=None):
               else ("Connected, idle" if np.client else "No session"))
 
     has = _has_track(np) or np.active
-    draw_card(img, "AIRPLAY",
+    draw_card(img, "AirPlay",
               np.art if (np.art is not None and has) else None,
               title=(np.title or "Untitled") if has else "Nothing playing",
               artist=(np.artist or "") if has else (np.sender or "Connect from a phone or computer"),
               album=(np.album or "") if has else "",
               sub=(np.sender or "") if has else "",
-              status=status, live=live, placeholder=placeholder)
+              status=status, live=live, placeholder=placeholder,
+              prev_title=getattr(np, "prev_title", "") if has else "",
+              prev_artist=getattr(np, "prev_artist", "") if has else "",
+              eyebrow="NOW PLAYING" if has else "")
     return img
 
 
