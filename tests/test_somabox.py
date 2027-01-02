@@ -428,6 +428,60 @@ def test_menu_timeout_returns_to_nowplaying():
 
 
 
+def test_menu_from_airplay_is_not_cancelled_instantly():
+    """Hold in AirPlay must open the menu and keep it open."""
+    a = app()
+    a.source, a.mode = "airplay", "airplay"
+    a.last_input = 900.0                 # last knob event 100 s ago, on a SomaFM screen
+    a.open_menu(1000.0, "airplay")
+    assert a.mode == "menu_list"
+    assert a.tick(1000.02) is False      # the loop's very next pass
+    assert a.mode == "menu_list"
+    assert a.tick(1000.0 + SM.IDLE_BACK + 0.1) is True
+    assert a.mode == "airplay"
+
+
+def test_event_loop_stamps_last_input():
+    src = (ROOT / "prototype" / "somabox_proto.py").read_text()
+    assert "any knob event, any mode" in src
+
+
+def test_airplay_live_stream_press_mutes_locally():
+    """A radio app ignores PlayPause: after the probe the DAC is muted."""
+    a = app()
+    a.source, a.mode = "airplay", "airplay"
+    a.airplay.active = True
+    a.airplay_remote = lambda cmd: None
+    muted = []
+    a._mixer = lambda m: muted.append(m) or True
+    now = 1000.0
+    a.airplay_press(now)
+    assert a.tick(now + 0.5) is False          # still waiting for the phone
+    assert not a.ap_muted and muted == []
+    assert a.tick(now + 0.8) is True
+    assert a.ap_muted and a.airplay.local_paused and muted == [True]
+    a.airplay_press(now + 1.0)                 # press again: back to live
+    assert not a.ap_muted and not a.airplay.local_paused and muted == [True, False]
+
+
+def test_airplay_music_app_pause_is_not_muted():
+    """A music app does pause on DACP: no local mute."""
+    a = app()
+    a.source, a.mode = "airplay", "airplay"
+    a.airplay.active = True
+    sent = []
+    a.airplay_remote = lambda cmd: sent.append(cmd)
+    muted = []
+    a._mixer = lambda m: muted.append(m) or True
+    now = 1000.0
+    a.airplay_press(now)
+    assert sent == ["PlayPause"]
+    a.airplay.paused = True
+    a.tick(now + 0.8)
+    assert not a.ap_muted and muted == []
+
+
+
 if __name__ == "__main__":
     import traceback
     ts = [(n, f) for n, f in sorted(globals().items())

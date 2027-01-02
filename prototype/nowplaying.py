@@ -122,6 +122,9 @@ class NowPlaying:
         self.model = ""                 # ssnc/cmod  (e.g. "iPhone14,2")
         self.title = self.artist = self.album = self.genre = ""
         self.prev_title = self.prev_artist = ""     # outgoing track
+        self.local_paused = False
+        self.epoch = 0                  # bumped when a play stream ends / starts
+       # muted by SomaBox (a live stream the app cannot pause)
         self._artist_prev, self._artist_at = "", 0.0  # artist before the last change, when
         self.duration_ms = 0
         self.progress = (0, 0, 0)       # raw start/current/end rtptime (ssnc/prgr)
@@ -293,6 +296,8 @@ class NowPlaying:
         """
         before, art0 = self._sig(), self.art
         title0, artist0 = self.title, self.artist
+        if str(item.get("code", "")) in ("pbeg", "pend", "conn", "disc", "prmp"):
+            self.epoch += 1             # stream ended/started: a new epoch
         tag = self._apply_raw(item)
         now = time.monotonic()
         if self.art is not art0:
@@ -581,8 +586,9 @@ def render_airplay(np, size=(W, H), placeholder=None):
     """AirPlay screen - identical card to SomaFM (draw_card)."""
     img = Image.new("RGB", size, _BG)
     fresh = np.active or (time.monotonic() - getattr(np, "_pend_at", 0.0) < 2.5)
-    live = fresh and not np.paused
-    status = (("Paused" if np.paused else "Playing") if fresh
+    lp = bool(getattr(np, "local_paused", False))   # we muted a live stream the app cannot pause
+    live = fresh and not np.paused and not lp
+    status = (("Paused" if (np.paused or lp) else "Playing") if fresh
               else ("Connected, idle" if np.client else "No session"))
 
     has = _has_track(np) or np.active

@@ -14,7 +14,7 @@ persist), or later from the web page — no code edits, no restarts.
 """
 from __future__ import annotations
 
-import argparse, json, os, select, sys, time, zlib
+import argparse, json, os, re, select, sys, time, zlib
 from functools import lru_cache
 import nowplaying as NP
 import subprocess
@@ -302,6 +302,30 @@ class Player:
 
 
 PAUSE_DIM, PAUSE_SLEEP, DIM_BLEND = 60.0, 30.0, 0.62
+AP_PROBE = 0.7                     # s to wait for the phone to report paused before muting
+
+
+def mixer_args(card, name, mute, alt=False):
+    """amixer argv for one control - ONE command token, never two.
+
+    "sset PCM mute on" is parsed as `mute` THEN `on`: the last token wins, which
+    is why it left the control UNMUTED.  "off"/"on" are the forms this box is
+    proven to honour; "mute"/"unmute" is the fallback.
+    """
+    if alt:
+        tok = "mute" if mute else "unmute"
+    else:
+        tok = "off" if mute else "on"
+    return ["amixer", "-c", str(card), "sset", name, tok]
+
+
+def mixer_state(out):
+    """True = muted, False = unmuted, None = this control shows no switch."""
+    if "[off]" in out:
+        return True
+    if "[on]" in out:
+        return False
+    return None
 COUNTDOWN_BLEND = 0.10            # extra darkening while the standby countdown runs   # paused -> dim -> standby
 
 # ── the state machine ───────────────────────────────────────────────────
@@ -329,6 +353,8 @@ class App:
         self.current = None              # set from the sorted list below, not the feed's first entry
         self.deadline, self.rows, self.row, self.backup = 0.0, [], 0, None
         self.last_input = 0.0                    # last knob event, for IDLE_BACK
+        self.ap_muted, self._ap_probe, self._ctl = False, 0.0, None
+        self._mute_epoch, self._mix_try = 0, 0.0
         self.prev_track, self.prev_artist = "", ""     # card "Previous track"
         self.refresh()                   # sorts by ui.view / ui.sort (popularity by default)
         if self.list:                    # start on the top of the list
@@ -434,6 +460,7 @@ class App:
 
     def standby(self):
         self.mode = "standby"
+        self.unmute()                    # never leave the DAC muted across a sleep
         self.paused, self.paused_at, self.dimmed = False, 0.0, False
         self.ap_paused_at = 0.0
         self.player.stop()
@@ -498,6 +525,7 @@ class App:
     # -- transport / menu helpers ---------------------------------------
     def open_menu(self, now, origin=None):
         self.menu_from = origin or self.mode
+        self.last_input = now            # the menu opens on a knob event
         self.row = 0
         self.build_rows()
         if self.rows and self.rows[0].get("key") == "back" and len(self.rows) > 1:
@@ -506,7 +534,7 @@ class App:
 
     def toggle_pause(self, now):
         if self.source == "airplay":
-            self.airplay_remote("PlayPause")  # phone pauses; np.paused follows
+            self.airplay_press(now)           # music: the phone pauses. radio: we mute
             return
         self.paused = not self.paused
         self.paused_at = now if self.paused else 0.0
@@ -631,6 +659,7 @@ class App:
             return
         now = time.monotonic() if now is None else now
         self.paused = False
+        self.force_unmute()             # a local mute never crosses a source change
         if name == "airplay":
             self.player.stop()
             self.suppress_until = 0.0
@@ -658,6 +687,96 @@ class App:
     def airplay_remote(self, cmd):
         """PlayPause / Next / Previous -> the sending device (iPhone)."""
         self._dbus("org.gnome.ShairportSync.RemoteControl." + cmd)
+
+    def _mixer_controls(self):
+        """Controls on the DAC card: shairport-sync's own first, then the rest."""
+        card = str(cfg.get("audio.dac_card") or "0")
+        names = []
+        try:
+            m = re.search(r'mixer_control_name\s*=\s*"([^"]+)"',
+                          open("/etc/shairport-sync.conf").read())
+            if m:
+                names.append(m.group(1))
+        except Exception:
+            pass
+        try:
+            out = subprocess.run(["amixer", "-c", card, "scontrols"],
+                                 capture_output=True, text=True, timeout=2).stdout
+        except Exception as e:
+            print("# mixer: amixer failed: %s" % e, file=sys.stderr, flush=True)
+            out = ""
+        for line in out.splitlines():
+            if line.startswith("Simple mixer control") and "'" in line:
+                n = line.split("'")[1]
+                if n not in names:
+                    names.append(n)
+        return card, names
+
+    def _mixer(self, mute):
+        """Mute/unmute the DAC.  True only if the control reads back in the
+        requested state, so the screen can never say "Paused" over sound."""
+        card, names = self._mixer_controls()
+        if not names:
+            print("# mixer: no control on card %s" % card, file=sys.stderr, flush=True)
+            return False
+        for n in names:
+            for alt in (False, True):
+                argv = mixer_args(card, n, mute, alt)
+                try:
+                    r = subprocess.run(argv, capture_output=True, text=True, timeout=3)
+                except Exception as e:
+                    print("# mixer: %s: %s" % (n, e), file=sys.stderr, flush=True)
+                    break
+                if r.returncode:
+                    print("# mixer: %s rc=%d %s" % (" ".join(argv[4:]), r.returncode,
+                          (r.stderr or "").strip()[:120]), file=sys.stderr, flush=True)
+                    continue
+                try:
+                    o = subprocess.run(["amixer", "-c", card, "sget", n],
+                                       capture_output=True, text=True, timeout=2).stdout
+                except Exception:
+                    return True                      # cannot verify: trust amixer
+                state = mixer_state(o)
+                if state is None or state == bool(mute):
+                    return True
+                print("# mixer: %s %s -> read back %s" % (n, argv[5],
+                      "muted" if state else "unmuted"), file=sys.stderr, flush=True)
+        return False
+
+    def force_unmute(self):
+        """Unconditional DAC unmute.  A mute survives a crash or a restart: the
+        state lives in the sound card, not in this process (ap_muted starts
+        False here), so nothing else would ever clear it."""
+        self.ap_muted = False
+        if getattr(self, "airplay", None) is not None:
+            self.airplay.local_paused = False
+        ok = self._mixer(False)
+        print("# mixer: unmute %s" % ("ok" if ok else "FAILED"),
+              file=sys.stderr, flush=True)
+        return ok
+
+    def unmute(self):
+        """Drop a local AirPlay mute.  Keeps the flag if the unmute did not take,
+        so tick() can retry."""
+        if getattr(self, "ap_muted", False):
+            if not self._mixer(False):
+                return False
+            self.ap_muted = False
+            if getattr(self, "airplay", None) is not None:
+                self.airplay.local_paused = False
+        return True
+
+    def airplay_press(self, now):
+        """Press in AirPlay. A music app pauses on DACP and shairport reports it;
+        a live-stream app ignores the command, so if the phone hasn't reported
+        paused AP_PROBE later we silence the DAC instead (see tick())."""
+        if getattr(self, "ap_muted", False):
+            self.unmute()                    # second press: back to live
+            return
+        was_paused = bool(getattr(self.airplay, "paused", False))
+        self.airplay_remote("PlayPause")
+        if not was_paused:                   # resuming: nothing to probe for
+            self._ap_probe = now
 
     def _resume_somafm(self):
         st = next((x for x in self.stations if x["id"] == self.current), None)
@@ -828,7 +947,22 @@ class App:
                 self.mode = "airplay" if self.source == "airplay" else "playing"
                 return True
         if self.mode == "airplay":              # phone paused: same 60 s / 30 s ladder
-            if getattr(self.airplay, "paused", False):
+            np_paused = bool(getattr(self.airplay, "paused", False))
+            if self._ap_probe and now - self._ap_probe >= AP_PROBE:
+                self._ap_probe = 0.0
+                if not np_paused and not self.ap_muted:   # the app ignored PlayPause
+                    if self._mixer(True):                 # only claim Paused if it stuck
+                        self.ap_muted = True
+                        self.airplay.local_paused = True
+                        self._mute_epoch = getattr(self.airplay, "epoch", 0)
+                    return True
+            if self.ap_muted and (np_paused or not self.airplay.live
+                                  or getattr(self.airplay, "epoch", 0) != getattr(self, "_mute_epoch", -1)):
+                if now - getattr(self, "_mix_try", 0.0) >= 0.5:   # retry 2x/s, not 50x
+                    self._mix_try = now
+                    return self.unmute()
+                return False
+            if np_paused:
                 if not self.ap_paused_at:
                     self.ap_paused_at = now
                     return True
@@ -1293,6 +1427,7 @@ def main():
     else:
         src = ScriptDial(DEMO)
 
+    app.force_unmute()                # clear any mute left in the card
     dirty, last_state = True, None
     live_prev = None
     try:
@@ -1309,8 +1444,9 @@ def main():
                 now = time.monotonic()
                 for ev in src.poll(0.05):
                     dirty = True
+                    app.last_input = now                 # any knob event, any mode
                     if app.mode == "airplay":            # spin = next/prev, press = play/pause, hold = menu
-                        if ev == PRESS:   app.airplay_remote("PlayPause")
+                        if ev == PRESS:   app.airplay_press(now)
                         elif ev == CW:    app.airplay_remote("Next")
                         elif ev == CCW:   app.airplay_remote("Previous")
                         elif ev == HOLD:
@@ -1366,6 +1502,7 @@ def main():
     finally:
         if isinstance(src, StdinDial):
             src.close()
+        app.unmute()                     # don't leave the DAC muted for the next start
         app.player.stop()
         app.airplay.close()
 
